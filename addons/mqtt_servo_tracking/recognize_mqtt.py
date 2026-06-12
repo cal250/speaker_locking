@@ -193,11 +193,14 @@ def _track_display_index(tracks: List[StableFaceTrack], track_id: int) -> Option
 @dataclass
 class ActionType(Enum):
     FACE_LOCKED = auto()
+    FACE_REACQUIRED = auto()
     FACE_LOST = auto()
     HEAD_LEFT = auto()
     HEAD_RIGHT = auto()
     EYE_BLINK = auto()
     SMILE = auto()
+    PHASE_CHANGE = auto()
+    MOVEMENT = auto()
 
 @dataclass
 class Action:
@@ -215,47 +218,134 @@ class FaceLock:
     last_mouth_size: Optional[float] = None
     history: List[Action] = field(default_factory=list)
     consecutive_frames: int = 0
-    
+    _smooth_eye_x: Optional[float] = None
+    _ref_eye_x: Optional[float] = None
+    _eye_span_ema: Optional[float] = None
+    _vert_eye_nose_ema: Optional[float] = None
+    _mouth_width_ema: Optional[float] = None
+    _mouth_lift_ema: Optional[float] = None
+    _blink_streak: int = 0
+    _smile_streak: int = 0
+    _head_streak: int = 0
+    _head_streak_dir: int = 0
+    _blink_cooldown_until: float = 0.0
+    _smile_cooldown_until: float = 0.0
+    _head_cooldown_until: float = 0.0
+    _action_warmup_frames: int = 0
+
     def update_position(self, kps: np.ndarray) -> List[Action]:
-        actions = []
+        """
+        Detect head turn, blink, and smile from 5-point landmarks.
+        kps: Leye, Reye, Nose, Lmouth, Rmouth — metrics are scale-normalized by eye span.
+        """
+        actions: List[Action] = []
         current_time = time.time()
-        
-        # Calculate face center
-        center_x = kps[:, 0].mean()
-        center_y = kps[:, 1].mean()
-        
-        # Detect head movement
-        if self.last_position is not None:
-            dx = center_x - self.last_position[0]
-            if dx > 10:  # Threshold for right movement
-                actions.append(Action(ActionType.HEAD_RIGHT, current_time, f"Moved right by {dx:.1f}px"))
-            elif dx < -10:  # Threshold for left movement
-                actions.append(Action(ActionType.HEAD_LEFT, current_time, f"Moved left by {abs(dx):.1f}px"))
-        
-        # Detect eye blink (using vertical distance between eyes and nose)
-        eye_level = (kps[0, 1] + kps[1, 1]) / 2  # Average y of both eyes
-        nose_y = kps[2, 1]
-        eye_dist = abs(eye_level - nose_y)
-        
-        if self.last_eye_dist is not None:
-            if eye_dist < self.last_eye_dist * 0.7:  # Threshold for blink
+        k = kps.astype(np.float32)
+        le, re, nose, lm, rm = k[0], k[1], k[2], k[3], k[4]
+
+        eye_mid_x = 0.5 * (float(le[0]) + float(re[0]))
+        eye_mid_y = 0.5 * (float(le[1]) + float(re[1]))
+        eye_span = float(max(np.linalg.norm(re - le), 12.0))
+        center_x = float(k[:, 0].mean())
+        center_y = float(k[:, 1].mean())
+
+        if self._smooth_eye_x is None:
+            self._smooth_eye_x = eye_mid_x
+            self._ref_eye_x = eye_mid_x
+        else:
+            self._smooth_eye_x = 0.72 * self._smooth_eye_x + 0.28 * eye_mid_x
+
+        vert_eye_nose = abs(eye_mid_y - float(nose[1])) / eye_span
+        mouth_width_norm = float(np.linalg.norm(rm - lm)) / eye_span
+        mouth_lift_norm = (float(nose[1]) - 0.5 * (float(lm[1]) + float(rm[1]))) / eye_span
+
+        if self._eye_span_ema is None:
+            self._eye_span_ema = eye_span
+            self._vert_eye_nose_ema = vert_eye_nose
+            self._mouth_width_ema = mouth_width_norm
+            self._mouth_lift_ema = mouth_lift_norm
+        else:
+            blend = 0.14 if self._action_warmup_frames < 12 else 0.06
+            self._eye_span_ema = (1.0 - blend) * self._eye_span_ema + blend * eye_span
+            self._vert_eye_nose_ema = (1.0 - blend) * self._vert_eye_nose_ema + blend * vert_eye_nose
+            self._mouth_width_ema = (1.0 - blend) * self._mouth_width_ema + blend * mouth_width_norm
+            self._mouth_lift_ema = (1.0 - blend) * self._mouth_lift_ema + blend * mouth_lift_norm
+
+        self._action_warmup_frames += 1
+        warmed_up = self._action_warmup_frames >= 12 and self._ref_eye_x is not None
+
+        if warmed_up:
+            ref = float(self._ref_eye_x)
+            smooth_x = float(self._smooth_eye_x)
+            yaw_delta = (smooth_x - ref) / eye_span
+
+            if abs(yaw_delta) < 0.05:
+                self._ref_eye_x = 0.96 * ref + 0.04 * smooth_x
+            elif abs(yaw_delta) >= 0.11:
+                turn_dir = 1 if yaw_delta > 0 else -1
+                if turn_dir == self._head_streak_dir:
+                    self._head_streak += 1
+                else:
+                    self._head_streak_dir = turn_dir
+                    self._head_streak = 1
+                if self._head_streak >= 2 and current_time >= self._head_cooldown_until:
+                    if turn_dir > 0:
+                        actions.append(
+                            Action(
+                                ActionType.HEAD_RIGHT,
+                                current_time,
+                                f"Looked right (yaw {yaw_delta * eye_span:.1f}px)",
+                            )
+                        )
+                    else:
+                        actions.append(
+                            Action(
+                                ActionType.HEAD_LEFT,
+                                current_time,
+                                f"Looked left (yaw {abs(yaw_delta) * eye_span:.1f}px)",
+                            )
+                        )
+                    self._head_cooldown_until = current_time + 0.75
+                    self._head_streak = 0
+                    self._ref_eye_x = smooth_x
+            else:
+                self._head_streak = 0
+                self._head_streak_dir = 0
+
+            span_ratio = eye_span / max(float(self._eye_span_ema), 1.0)
+            vert_ratio = vert_eye_nose / max(float(self._vert_eye_nose_ema), 1e-4)
+            blink_like = span_ratio < 0.93 or vert_ratio < 0.86
+            if blink_like:
+                self._blink_streak += 1
+            else:
+                self._blink_streak = 0
+            if self._blink_streak >= 2 and current_time >= self._blink_cooldown_until:
                 actions.append(Action(ActionType.EYE_BLINK, current_time, "Blink detected"))
-        
-        # Detect smile (using mouth width/height ratio)
-        mouth_width = abs(kps[3, 0] - kps[4, 0])
-        mouth_height = abs(kps[3, 1] - kps[4, 1])
-        mouth_ratio = mouth_width / (mouth_height + 1e-5)
-        
-        if self.last_mouth_size is not None and mouth_ratio > 1.5 * self.last_mouth_size:
-            actions.append(Action(ActionType.SMILE, current_time, f"Smile detected (ratio: {mouth_ratio:.2f})"))
-        
-        # Update state
+                self._blink_cooldown_until = current_time + 1.1
+                self._blink_streak = 0
+
+            mouth_wide = mouth_width_norm > float(self._mouth_width_ema) * 1.09
+            mouth_up = mouth_lift_norm > float(self._mouth_lift_ema) + 0.035
+            if mouth_wide and mouth_up:
+                self._smile_streak += 1
+            else:
+                self._smile_streak = 0
+            if self._smile_streak >= 3 and current_time >= self._smile_cooldown_until:
+                actions.append(
+                    Action(
+                        ActionType.SMILE,
+                        current_time,
+                        f"Smile detected (width {mouth_width_norm:.2f}, lift {mouth_lift_norm:.2f})",
+                    )
+                )
+                self._smile_cooldown_until = current_time + 1.5
+                self._smile_streak = 0
+
         self.last_position = (center_x, center_y)
-        self.last_eye_dist = eye_dist
-        self.last_mouth_size = mouth_ratio
+        self.last_eye_dist = vert_eye_nose * eye_span
+        self.last_mouth_size = mouth_width_norm
         self.last_seen = current_time
         self.consecutive_frames += 1
-        
         return actions
 
 @dataclass
@@ -1310,20 +1400,101 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 # -------------------------
-# Demo
+# Session / action logs
 # -------------------------
-def save_action_history(face_name: str, actions: List[Action]):
+LOGS_DIR = REPO_ROOT / "logs"
+
+
+def _safe_log_name(name: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(name).strip())
+    return cleaned or "speaker"
+
+
+def _format_action_line(action: Action) -> str:
+    time_str = datetime.fromtimestamp(action.timestamp).strftime("%Y-%m-%d %H:%M:%S.%f")
+    return f"{time_str} - {action.type.name}: {action.details}\n"
+
+
+class FileSessionLogger:
+    """Write session and per-lock history logs incrementally (not only on unlock)."""
+
+    def __init__(self, logs_dir: Path = LOGS_DIR):
+        self.logs_dir = logs_dir
+        self.session_file: Optional[Path] = None
+        self.lock_file: Optional[Path] = None
+        self.lock_target: Optional[str] = None
+
+    def start(self) -> None:
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.session_file = self.logs_dir / f"session_{stamp}.txt"
+        self._append(self.session_file, "SESSION", "recognize_mqtt started")
+
+    def write(self, category: str, message: str) -> None:
+        if self.session_file is not None:
+            self._append(self.session_file, category, message)
+
+    def on_lock(self, name: str, details: str) -> None:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe = _safe_log_name(name)
+        self.lock_file = self.logs_dir / f"{safe}_history_{stamp}.txt"
+        self.lock_target = name
+        self._append(self.lock_file, "FACE_LOCKED", details)
+        self.write("LOCK", f"{name} — {details}")
+
+    def on_action(self, action: Action) -> None:
+        if self.lock_file is None:
+            return
+        with open(self.lock_file, "a", encoding="utf-8") as f:
+            f.write(_format_action_line(action))
+
+    def on_unlock(self, name: str) -> None:
+        self.write("UNLOCK", name)
+        self.lock_file = None
+        self.lock_target = None
+
+    def shutdown(self, face_lock: Optional[FaceLock] = None) -> None:
+        if face_lock is not None and face_lock.history:
+            save_action_history(face_lock.target_name, face_lock.history, session_logger=self)
+        if self.session_file is not None:
+            self._append(self.session_file, "SESSION", "recognize_mqtt stopped")
+
+    @staticmethod
+    def _append(path: Path, category: str, message: str) -> None:
+        line = f"{datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')} [{category}] {message}\n"
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line)
+
+
+def save_action_history(
+    face_name: str,
+    actions: List[Action],
+    *,
+    session_logger: Optional[FileSessionLogger] = None,
+) -> Optional[Path]:
     if not actions:
-        return
-    
-    timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
-    filename = f"{face_name}_history_{timestamp}.txt"
-    os.makedirs("logs", exist_ok=True)
-    
-    with open(f"logs/{filename}", "w") as f:
+        return None
+
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    if session_logger is not None and session_logger.lock_file is not None:
+        out_path = session_logger.lock_file
+    else:
+        timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+        out_path = LOGS_DIR / f"{_safe_log_name(face_name)}_history_{timestamp}.txt"
+
+    with open(out_path, "w", encoding="utf-8") as f:
         for action in actions:
-            time_str = datetime.fromtimestamp(action.timestamp).strftime("%Y-%m-%d %H:%M:%S.%f")
-            f.write(f"{time_str} - {action.type.name}: {action.details}\n")
+            f.write(_format_action_line(action))
+    return out_path
+
+
+def record_face_lock_action(
+    face_lock: FaceLock,
+    action: Action,
+    session_logger: FileSessionLogger,
+) -> None:
+    face_lock.history.append(action)
+    session_logger.on_action(action)
 
 def main():
     args = parse_args()
@@ -1480,7 +1651,11 @@ def main():
     frame_idx = 0
     prev_movement_command = MOVEMENT_IDLE
     prev_lock_phase = ""
-    
+    prev_locked_face_found = False
+    session_logger = FileSessionLogger()
+    session_logger.start()
+    print(f"[Log] Session log: {session_logger.session_file}")
+
     try:
         while True:
             ok, frame = cap.read()
@@ -1514,7 +1689,8 @@ def main():
                 and face_lock
                 and (current_time - face_lock.last_seen) > lock_timeout_sec
             ):
-                save_action_history(face_lock.target_name, face_lock.history)
+                save_action_history(face_lock.target_name, face_lock.history, session_logger=session_logger)
+                session_logger.on_unlock(face_lock.target_name)
                 print(f"[FaceLock] Timeout - Unlocked {face_lock.target_name}")
                 face_lock = None
                 selected_track_id = None
@@ -1544,6 +1720,16 @@ def main():
                         print("[FaceLock] Located — STOP_HOLD then CENTERING")
                         locked_track_id = reacquired
                         _enter_stop_hold_phase(motion_state, int(args.stop_hold_frames))
+                        if face_lock is not None:
+                            record_face_lock_action(
+                                face_lock,
+                                Action(
+                                    ActionType.FACE_REACQUIRED,
+                                    current_time,
+                                    "Locked face reacquired during search",
+                                ),
+                                session_logger,
+                            )
             
             for display_idx, track in enumerate(stable_tracks, start=1):
                 f = track.det
@@ -1559,6 +1745,7 @@ def main():
                     actions = face_lock.update_position(f.kps)
                     face_lock.history.extend(actions)
                     for action in actions:
+                        session_logger.on_action(action)
                         print(f"[Action] {action.type.name}: {action.details}")
                     is_locked_face = True
                     locked_face_found = True
@@ -1755,8 +1942,6 @@ def main():
                         and prev_movement_command != MOVEMENT_SEARCH)
                 )
                 mqtt_publisher.publish(movement_command, force=force_mqtt)
-                prev_movement_command = movement_command
-                prev_lock_phase = motion_state.lock_phase
                 mqtt_publisher.publish_status(
                     build_dashboard_status(
                         movement_command=movement_command,
@@ -1770,7 +1955,54 @@ def main():
                         lock_phase=motion_state.lock_phase,
                     )
                 )
-            
+
+            if movement_command != prev_movement_command:
+                session_logger.write("MQTT", movement_command)
+                if face_lock is not None and movement_command in (
+                    MOVEMENT_SEARCH,
+                    MOVEMENT_CENTER,
+                    MOVEMENT_IDLE,
+                ):
+                    record_face_lock_action(
+                        face_lock,
+                        Action(
+                            ActionType.MOVEMENT,
+                            current_time,
+                            f"MQTT command: {movement_command}",
+                        ),
+                        session_logger,
+                    )
+            if motion_state.lock_phase != prev_lock_phase:
+                session_logger.write("PHASE", motion_state.lock_phase)
+                if face_lock is not None:
+                    record_face_lock_action(
+                        face_lock,
+                        Action(
+                            ActionType.PHASE_CHANGE,
+                            current_time,
+                            f"Phase: {motion_state.lock_phase}",
+                        ),
+                        session_logger,
+                    )
+            if (
+                face_lock is not None
+                and prev_locked_face_found
+                and not locked_face_found
+            ):
+                record_face_lock_action(
+                    face_lock,
+                    Action(
+                        ActionType.FACE_LOST,
+                        current_time,
+                        "Locked face left frame — starting search",
+                    ),
+                    session_logger,
+                )
+
+            prev_movement_command = movement_command
+            prev_lock_phase = motion_state.lock_phase
+            prev_locked_face_found = locked_face_found
+
             # Draw UI elements with proper spacing and modern styling
             y_offset = 35
             
@@ -1867,7 +2099,8 @@ def main():
                 print(f"[recognize] debug overlay: {'ON' if show_debug else 'OFF'}")
             elif key == ord('l'):  # Lock/unlock face
                 if face_lock:  # Unlock if already locked
-                    save_action_history(face_lock.target_name, face_lock.history)
+                    save_action_history(face_lock.target_name, face_lock.history, session_logger=session_logger)
+                    session_logger.on_unlock(face_lock.target_name)
                     print(f"[FaceLock] Unlocked {face_lock.target_name}")
                     face_lock = None
                     selected_track_id = None
@@ -1885,12 +2118,16 @@ def main():
                         last_seen=current_time
                     )
                     face_lock.update_position(kps)  # Initialize position tracking
-                    face_lock.history.append(Action(
+                    lock_action = Action(
                         ActionType.FACE_LOCKED,
                         current_time,
-                        f"Face locked: {name}"
-                    ))
+                        f"Face locked: {name}",
+                    )
+                    face_lock.history.append(lock_action)
+                    session_logger.on_lock(name, lock_action.details)
+                    session_logger.on_action(lock_action)
                     locked_track_id = selected_track_id
+                    prev_locked_face_found = True
                     motion_state = TrackingMotionState(lock_phase=LOCK_PHASE_CENTERING)
                     _enter_centering_phase(motion_state)
                     sel_num = _track_display_index(stable_tracks, selected_track_id) if selected_track_id is not None else None
@@ -1899,6 +2136,10 @@ def main():
             
             cv2.imshow("Face Recognition - Press 'q' to quit", vis)
     finally:
+        session_logger.shutdown(face_lock)
+        if face_lock is not None:
+            print(f"[Log] Lock history saved under logs/")
+        print(f"[Log] Session log: {session_logger.session_file}")
         if mqtt_publisher is not None:
             mqtt_publisher.publish(MOVEMENT_IDLE, force=True)
             mqtt_publisher.publish_status(
