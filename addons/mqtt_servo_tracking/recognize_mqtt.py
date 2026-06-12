@@ -49,8 +49,26 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.config import (
+    camera_open_error_message,
+    detect_interface_ipv4,
+    get_camera_index,
+    get_camera_size,
+    get_mqtt_broker_lan_ip,
+    get_mqtt_movement_topic,
+    get_mqtt_status_topic,
+    get_performance_config,
+    get_tracking_config,
+    get_ui_config,
+    load_config,
+    open_camera,
+)
 from src.haar_5pt import align_face_5pt
-from src.onnx_providers import select_provider_interactive, get_provider_display_name
+from src.onnx_providers import (
+    get_provider_display_name,
+    select_provider_interactive,
+    select_providers_from_arg,
+)
 
 # -------------------------
 # Data
@@ -63,6 +81,114 @@ class FaceDet:
     y2: int
     score: float
     kps: np.ndarray # (5,2) float32 in FULL-frame coords
+
+
+@dataclass
+class StableFaceTrack:
+    track_id: int
+    det: FaceDet
+    embedding_history: List[np.ndarray] = field(default_factory=list)
+    label_history: List[str] = field(default_factory=list)
+    missed_frames: int = 0
+    cached_label: str = "Unknown"
+    cached_line2: str = ""
+    cached_accepted: bool = False
+    cached_emb: Optional[np.ndarray] = None
+
+
+class FaceTrackStabilizer:
+    """Keep stable track IDs and smooth boxes/landmarks across frames."""
+
+    def __init__(
+        self,
+        bbox_alpha: float = 0.28,
+        kps_alpha: float = 0.35,
+        match_max_px: float = 120.0,
+        max_missed_frames: int = 4,
+    ):
+        self.bbox_alpha = float(max(0.05, min(1.0, bbox_alpha)))
+        self.kps_alpha = float(max(0.05, min(1.0, kps_alpha)))
+        self.match_max_px = float(max(20.0, match_max_px))
+        self.max_missed_frames = int(max(1, max_missed_frames))
+        self._tracks: Dict[int, StableFaceTrack] = {}
+        self._next_track_id = 1
+
+    @staticmethod
+    def _center(det: FaceDet) -> Tuple[float, float]:
+        return _eye_center(det.kps)
+
+    def _smooth_det(self, prev: FaceDet, new: FaceDet, frame_w: int, frame_h: int) -> FaceDet:
+        ka = self.kps_alpha
+        prev_eye = float(np.linalg.norm(prev.kps[1] - prev.kps[0]))
+        new_eye = float(np.linalg.norm(new.kps[1] - new.kps[0]))
+        if prev_eye > 1.0 and abs(new_eye - prev_eye) / prev_eye > 0.35:
+            ka *= 0.45
+        kps = prev.kps.astype(np.float32) * (1.0 - ka) + new.kps.astype(np.float32) * ka
+        score = max(prev.score, new.score)
+        return _face_det_from_kps(kps, frame_w, frame_h, score=score)
+
+    def update(self, detections: List[FaceDet], frame_w: int, frame_h: int) -> List[StableFaceTrack]:
+        if not self._tracks:
+            for det in detections:
+                tid = self._next_track_id
+                self._next_track_id += 1
+                self._tracks[tid] = StableFaceTrack(track_id=tid, det=det)
+            return _tracks_left_to_right(list(self._tracks.values()))
+
+        track_ids = list(self._tracks.keys())
+        unmatched_tracks = set(track_ids)
+        unmatched_dets = set(range(len(detections)))
+        matches: List[Tuple[int, int]] = []
+
+        pairs: List[Tuple[float, int, int]] = []
+        for tid in track_ids:
+            tcx, tcy = self._center(self._tracks[tid].det)
+            for di, det in enumerate(detections):
+                dcx, dcy = self._center(det)
+                dist = float(np.hypot(dcx - tcx, dcy - tcy))
+                if dist <= self.match_max_px:
+                    pairs.append((dist, tid, di))
+        pairs.sort(key=lambda item: item[0])
+        used_tracks = set()
+        used_dets = set()
+        for _, tid, di in pairs:
+            if tid in used_tracks or di in used_dets:
+                continue
+            matches.append((tid, di))
+            used_tracks.add(tid)
+            used_dets.add(di)
+
+        for tid, di in matches:
+            track = self._tracks[tid]
+            track.det = self._smooth_det(track.det, detections[di], frame_w, frame_h)
+            track.missed_frames = 0
+            unmatched_tracks.discard(tid)
+            unmatched_dets.discard(di)
+
+        for tid in list(unmatched_tracks):
+            track = self._tracks[tid]
+            track.missed_frames += 1
+            if track.missed_frames > self.max_missed_frames:
+                del self._tracks[tid]
+
+        for di in sorted(unmatched_dets):
+            tid = self._next_track_id
+            self._next_track_id += 1
+            self._tracks[tid] = StableFaceTrack(track_id=tid, det=detections[di])
+
+        return _tracks_left_to_right(list(self._tracks.values()))
+
+
+def _tracks_left_to_right(tracks: List[StableFaceTrack]) -> List[StableFaceTrack]:
+    """Stable on-screen order: left to right by face center."""
+    return sorted(tracks, key=lambda t: 0.5 * (t.det.x1 + t.det.x2))
+
+
+def _track_display_index(tracks: List[StableFaceTrack], track_id: int) -> Optional[int]:
+    for i, track in enumerate(tracks):
+        if track.track_id == track_id:
+            return i + 1
+    return None
 
 @dataclass
 class ActionType(Enum):
@@ -160,28 +286,36 @@ def _clip_xyxy(x1: float, y1: float, x2: float, y2: float, W: int, H: int) -> Tu
         y1, y2 = y2, y1
     return x1, y1, x2, y2
 
-def _bbox_from_5pt(
-    kps: np.ndarray,
-    pad_x: float = 0.55,
-    pad_y_top: float = 0.85,
-    pad_y_bot: float = 1.15,
-) -> np.ndarray:
+def _eye_center(kps: np.ndarray) -> Tuple[float, float]:
+    k = kps.astype(np.float32)
+    return (0.5 * (float(k[0, 0]) + float(k[1, 0])), 0.5 * (float(k[0, 1]) + float(k[1, 1])))
+
+
+def _bbox_from_5pt(kps: np.ndarray) -> np.ndarray:
     """
-    Build a nicer face-like bbox from 5 points with asymmetric padding.
-    kps: (5,2) in full-frame coords
+    Eye-anchored face box (stable; avoids mouth/chin drift from Haar).
+    kps order: Leye, Reye, Nose, Lmouth, Rmouth
     """
     k = kps.astype(np.float32)
-    x_min = float(np.min(k[:, 0]))
-    x_max = float(np.max(k[:, 0]))
-    y_min = float(np.min(k[:, 1]))
-    y_max = float(np.max(k[:, 1]))
-    w = max(1.0, x_max - x_min)
-    h = max(1.0, y_max - y_min)
-    x1 = x_min - pad_x * w
-    x2 = x_max + pad_x * w
-    y1 = y_min - pad_y_top * h
-    y2 = y_max + pad_y_bot * h
+    le, re = k[0], k[1]
+    eye_mid_x = 0.5 * (le[0] + re[0])
+    eye_mid_y = 0.5 * (le[1] + re[1])
+    eye_dist = float(np.linalg.norm(re - le))
+    eye_dist = max(eye_dist, 12.0)
+    cx = eye_mid_x
+    cy = eye_mid_y + 0.30 * eye_dist
+    half_w = 0.78 * eye_dist
+    y1 = cy - 1.05 * eye_dist
+    y2 = cy + 0.82 * eye_dist
+    x1 = cx - half_w
+    x2 = cx + half_w
     return np.array([x1, y1, x2, y2], dtype=np.float32)
+
+
+def _face_det_from_kps(kps: np.ndarray, frame_w: int, frame_h: int, score: float = 1.0) -> FaceDet:
+    bb = _bbox_from_5pt(kps)
+    x1, y1, x2, y2 = _clip_xyxy(bb[0], bb[1], bb[2], bb[3], frame_w, frame_h)
+    return FaceDet(x1=x1, y1=y1, x2=x2, y2=y2, score=score, kps=kps.astype(np.float32))
 
 def _kps_span_ok(kps: np.ndarray, min_eye_dist: float) -> bool:
     """
@@ -195,6 +329,10 @@ def _kps_span_ok(kps: np.ndarray, min_eye_dist: float) -> bool:
     if eye_dist < float(min_eye_dist):
         return False
     if not (lm[1] > no[1] and rm[1] > no[1]):
+        return False
+    if not (le[1] < no[1] and re[1] < no[1]):
+        return False
+    if not (le[0] < no[0] < re[0]):
         return False
     return True
 
@@ -235,7 +373,14 @@ class ArcFaceEmbedderONNX:
         self.debug = bool(debug)
         if providers is None:
             providers = ["CPUExecutionProvider"]
-        self.sess = ort.InferenceSession(model_path, providers=providers)
+        sess_options = ort.SessionOptions()
+        sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        sess_options.intra_op_num_threads = 0
+        self.sess = ort.InferenceSession(
+            model_path,
+            sess_options=sess_options,
+            providers=providers,
+        )
         self.in_name = self.sess.get_inputs()[0].name
         self.out_name = self.sess.get_outputs()[0].name
         if self.debug:
@@ -250,7 +395,7 @@ class ArcFaceEmbedderONNX:
             img = cv2.resize(img, (self.in_w, self.in_h), interpolation=cv2.INTER_LINEAR)
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32)
         rgb = (rgb - 127.5) / 128.0
-        x = rgb[None, ...]
+        x = np.transpose(rgb, (2, 0, 1))[None, ...]
         return x.astype(np.float32)
 
     @staticmethod
@@ -275,9 +420,15 @@ class HaarFaceMesh5pt:
         model_path: str = "models/face_landmarker.task",
         min_size: Tuple[int, int] = (70, 70),
         debug: bool = False,
+        detect_scale: float = 1.0,
+        haar_scale_factor: float = 1.1,
+        haar_min_neighbors: int = 5,
     ):
         self.debug = bool(debug)
         self.min_size = tuple(map(int, min_size))
+        self.detect_scale = float(max(0.35, min(1.0, detect_scale)))
+        self.haar_scale_factor = float(max(1.05, haar_scale_factor))
+        self.haar_min_neighbors = int(max(3, haar_min_neighbors))
         if haar_xml is None:
             haar_xml = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
         self.face_cascade = cv2.CascadeClassifier(haar_xml)
@@ -312,12 +463,18 @@ class HaarFaceMesh5pt:
         self.IDX_MOUTH_RIGHT = 291
 
     def _haar_faces(self, gray: np.ndarray) -> np.ndarray:
+        min_size = self.min_size
+        if self.detect_scale < 1.0:
+            min_size = (
+                max(20, int(round(self.min_size[0] * self.detect_scale))),
+                max(20, int(round(self.min_size[1] * self.detect_scale))),
+            )
         faces = self.face_cascade.detectMultiScale(
             gray,
-            scaleFactor=1.1,
-            minNeighbors=5,
+            scaleFactor=self.haar_scale_factor,
+            minNeighbors=self.haar_min_neighbors,
             flags=cv2.CASCADE_SCALE_IMAGE,
-            minSize=self.min_size,
+            minSize=min_size,
         )
         if faces is None or len(faces) == 0:
             return np.zeros((0, 4), dtype=np.int32)
@@ -350,7 +507,18 @@ class HaarFaceMesh5pt:
 
     def detect(self, frame_bgr: np.ndarray, max_faces: int = 5) -> List[FaceDet]:
         H, W = frame_bgr.shape[:2]
-        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+        inv_scale = 1.0 / self.detect_scale
+        if self.detect_scale < 1.0:
+            small = cv2.resize(
+                frame_bgr,
+                None,
+                fx=self.detect_scale,
+                fy=self.detect_scale,
+                interpolation=cv2.INTER_LINEAR,
+            )
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+        else:
+            gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
         faces = self._haar_faces(gray)
         if faces.shape[0] == 0:
             return []
@@ -362,9 +530,20 @@ class HaarFaceMesh5pt:
         
         out: List[FaceDet] = []
         for (x, y, w, h) in faces:
-            # expand ROI a bit for FaceMesh stability
-            mx, my = 0.25 * w, 0.35 * h
-            rx1, ry1, rx2, ry2 = _clip_xyxy(x - mx, y - my, x + w + mx, y + h + my, W, H)
+            if inv_scale != 1.0:
+                x = int(round(x * inv_scale))
+                y = int(round(y * inv_scale))
+                w = int(round(w * inv_scale))
+                h = int(round(h * inv_scale))
+            # Expand ROI upward — Haar often sits low (chin/mouth); FaceMesh needs full face.
+            rx1, ry1, rx2, ry2 = _clip_xyxy(
+                x - 0.30 * w,
+                y - 0.55 * h,
+                x + w + 0.30 * w,
+                y + h + 0.22 * h,
+                W,
+                H,
+            )
             roi = frame_bgr[ry1:ry2, rx1:rx2]
             kps_roi = self._roi_facemesh_5pt(roi)
             if kps_roi is None:
@@ -383,17 +562,7 @@ class HaarFaceMesh5pt:
                     print("[recognize] 5pt geometry failed -> skip")
                 continue
             
-            # build bbox from kps (centered)
-            bb = _bbox_from_5pt(kps, pad_x=0.55, pad_y_top=0.85, pad_y_bot=1.15)
-            x1, y1, x2, y2 = _clip_xyxy(bb[0], bb[1], bb[2], bb[3], W, H)
-            
-            out.append(
-                FaceDet(
-                    x1=x1, y1=y1, x2=x2, y2=y2,
-                    score=1.0,
-                    kps=kps.astype(np.float32),
-                )
-            )
+            out.append(_face_det_from_kps(kps, W, H, score=1.0))
         return out
 
     def close(self):
@@ -525,14 +694,110 @@ MOVEMENT_RIGHT = "RIGHT"
 MOVEMENT_CENTER = "CENTER"
 MOVEMENT_SEARCH = "SEARCH"
 MOVEMENT_IDLE = "IDLE"
-DEFAULT_MQTT_BROKER = "157.173.101.159"
-DEFAULT_MOVEMENT_TOPIC = "vision/teamalpha/movement"
-DEFAULT_STATUS_TOPIC = "vision/teamalpha/status"
+DEFAULT_MQTT_BROKER = get_mqtt_broker_lan_ip()
+DEFAULT_MOVEMENT_TOPIC = get_mqtt_movement_topic()
+DEFAULT_STATUS_TOPIC = get_mqtt_status_topic()
+
+
+LOCK_PHASE_LOCATING = "LOCATING"
+LOCK_PHASE_STOP_HOLD = "STOP_HOLD"
+LOCK_PHASE_CENTERING = "CENTERING"
+LOCK_PHASE_TRACKING = "TRACKING"
 
 
 def compute_face_error_x(kps: np.ndarray, frame_width: int) -> float:
-    face_center_x = float(np.mean(kps[:, 0]))
-    return face_center_x - (float(frame_width) / 2.0)
+    """Pixels from screen centerline to face eye-midpoint (0 = perfectly centered)."""
+    eye_x, _ = _eye_center(kps)
+    return eye_x - (float(frame_width) * 0.5)
+
+
+def _enter_stop_hold_phase(state: "TrackingMotionState", stop_hold_frames: int) -> None:
+    state.lock_phase = LOCK_PHASE_STOP_HOLD
+    state.stop_hold_remaining = int(max(1, stop_hold_frames))
+    state.search_active = False
+    state.search_started_at = None
+    state.face_missing_since = None
+    state.filtered_error_x = None
+    state.stable_track_command = MOVEMENT_CENTER
+    state.pending_track_command = None
+    state.pending_track_count = 0
+    state.centered_streak = 0
+
+
+def _enter_centering_phase(state: "TrackingMotionState") -> None:
+    state.lock_phase = LOCK_PHASE_CENTERING
+    state.search_active = False
+    state.search_started_at = None
+    state.face_missing_since = None
+    state.filtered_error_x = None
+    state.stable_track_command = MOVEMENT_CENTER
+    state.pending_track_command = None
+    state.pending_track_count = 0
+    state.centered_streak = 0
+    state.stop_hold_remaining = 0
+
+
+@dataclass
+class TrackingMotionState:
+    lock_phase: str = LOCK_PHASE_LOCATING
+    stable_track_command: str = MOVEMENT_CENTER
+    pending_track_command: Optional[str] = None
+    pending_track_count: int = 0
+    filtered_error_x: Optional[float] = None
+    face_missing_since: Optional[float] = None
+    search_active: bool = False
+    search_started_at: Optional[float] = None
+    search_primary_direction: str = MOVEMENT_LEFT
+    last_known_error_x: float = 0.0
+    center_latched: bool = False
+    centered_streak: int = 0
+    stop_hold_remaining: int = 0
+    motion_frame_idx: int = 0
+    search_sweep_announced: bool = False
+    sweep_latched: bool = False
+
+
+def _apply_command_confirm(
+    state: TrackingMotionState,
+    desired: str,
+    confirm_frames: int,
+) -> str:
+    if desired == state.stable_track_command:
+        state.pending_track_command = None
+        state.pending_track_count = 0
+        return state.stable_track_command
+
+    if state.pending_track_command == desired:
+        state.pending_track_count += 1
+    else:
+        state.pending_track_command = desired
+        state.pending_track_count = 1
+
+    if state.pending_track_count >= int(max(1, confirm_frames)):
+        state.stable_track_command = desired
+        state.pending_track_command = None
+        state.pending_track_count = 0
+    return state.stable_track_command
+
+
+def proportional_desired_command(
+    raw_error_x: float,
+    movement_error_x: float,
+    deadzone_px: float,
+    soft_zone_px: float,
+    slow_zone_px: float,
+    motion_frame_idx: int,
+    slow_pulse_interval: int,
+) -> str:
+    abs_raw = abs(float(raw_error_x))
+    if abs_raw <= float(deadzone_px) or abs_raw <= float(soft_zone_px):
+        return MOVEMENT_CENTER
+    direction = MOVEMENT_LEFT if movement_error_x < 0.0 else MOVEMENT_RIGHT
+    if abs_raw <= float(slow_zone_px):
+        interval = int(max(2, slow_pulse_interval))
+        if motion_frame_idx % interval != 0:
+            return MOVEMENT_CENTER
+    return direction
 
 
 def command_from_error_with_hysteresis(
@@ -553,6 +818,166 @@ def command_from_error_with_hysteresis(
     return MOVEMENT_RIGHT
 
 
+def resolve_locked_movement(
+    *,
+    face_lock: FaceLock,
+    locked_face_found: bool,
+    locked_face_kps: Optional[np.ndarray],
+    frame_width: int,
+    current_time: float,
+    state: TrackingMotionState,
+    deadzone_px: float,
+    center_exit_hysteresis_px: float,
+    error_smooth_alpha: float,
+    command_confirm_frames: int,
+    loss_hold_sec: float,
+    search_delay_sec: float,
+    search_chase_sec: float,
+    stop_hold_frames: int = 18,
+    centering_lock_frames: int = 12,
+    centering_error_alpha: float = 0.25,
+    centering_confirm_frames: int = 3,
+    centering_soft_zone_px: float = 55.0,
+    centering_slow_zone_px: float = 95.0,
+    tracking_soft_zone_px: float = 62.0,
+    slow_pulse_interval: int = 3,
+) -> Tuple[str, float]:
+    """
+    LOCATING -> STOP_HOLD -> CENTERING -> TRACKING
+    Proportional zones keep motor smooth; CENTER means hold pan angle on ESP.
+    """
+    state.motion_frame_idx += 1
+
+    if locked_face_found and locked_face_kps is not None:
+        raw_error_x = compute_face_error_x(locked_face_kps, frame_width)
+        state.last_known_error_x = raw_error_x
+
+        if state.lock_phase == LOCK_PHASE_LOCATING:
+            _enter_stop_hold_phase(state, stop_hold_frames)
+
+        state.face_missing_since = None
+        state.search_active = False
+        state.search_started_at = None
+        state.search_sweep_announced = False
+        state.sweep_latched = False
+
+        if state.lock_phase == LOCK_PHASE_STOP_HOLD:
+            state.stop_hold_remaining -= 1
+            state.stable_track_command = MOVEMENT_CENTER
+            if state.stop_hold_remaining <= 0:
+                _enter_centering_phase(state)
+            return MOVEMENT_CENTER, raw_error_x
+
+        alpha = (
+            centering_error_alpha
+            if state.lock_phase == LOCK_PHASE_CENTERING
+            else error_smooth_alpha
+        )
+        if state.filtered_error_x is None:
+            state.filtered_error_x = raw_error_x
+        else:
+            state.filtered_error_x = (
+                alpha * raw_error_x + (1.0 - alpha) * state.filtered_error_x
+            )
+        movement_error_x = float(state.filtered_error_x)
+
+        if state.lock_phase == LOCK_PHASE_CENTERING:
+            if abs(raw_error_x) <= float(deadzone_px):
+                state.centered_streak += 1
+            else:
+                state.centered_streak = 0
+
+            desired = proportional_desired_command(
+                raw_error_x=raw_error_x,
+                movement_error_x=movement_error_x,
+                deadzone_px=deadzone_px,
+                soft_zone_px=centering_soft_zone_px,
+                slow_zone_px=centering_slow_zone_px,
+                motion_frame_idx=state.motion_frame_idx,
+                slow_pulse_interval=slow_pulse_interval,
+            )
+            _apply_command_confirm(state, desired, centering_confirm_frames)
+
+            if state.centered_streak >= int(centering_lock_frames):
+                state.lock_phase = LOCK_PHASE_TRACKING
+                state.stable_track_command = MOVEMENT_CENTER
+                state.centered_streak = 0
+
+            return state.stable_track_command, movement_error_x
+
+        desired_track_command = proportional_desired_command(
+            raw_error_x=raw_error_x,
+            movement_error_x=movement_error_x,
+            deadzone_px=deadzone_px,
+            soft_zone_px=tracking_soft_zone_px,
+            slow_zone_px=centering_slow_zone_px,
+            motion_frame_idx=state.motion_frame_idx,
+            slow_pulse_interval=slow_pulse_interval,
+        )
+        if desired_track_command == MOVEMENT_CENTER:
+            desired_track_command = command_from_error_with_hysteresis(
+                error_x=movement_error_x,
+                deadzone_px=deadzone_px,
+                center_exit_hysteresis_px=center_exit_hysteresis_px,
+                previous_command=state.stable_track_command,
+            )
+
+        _apply_command_confirm(state, desired_track_command, command_confirm_frames)
+        state.center_latched = state.stable_track_command == MOVEMENT_CENTER
+        return state.stable_track_command, movement_error_x
+
+    state.lock_phase = LOCK_PHASE_LOCATING
+    if state.face_missing_since is None:
+        state.face_missing_since = current_time
+        state.search_sweep_announced = False
+        state.sweep_latched = False
+
+    lost_for = current_time - state.face_missing_since
+    settle_sec = float(max(0.0, max(loss_hold_sec, search_delay_sec)))
+    if not state.sweep_latched and lost_for < settle_sec:
+        return MOVEMENT_CENTER, state.last_known_error_x
+
+    chase_sec = float(max(0.0, search_chase_sec))
+    if not state.sweep_latched and chase_sec > 0.0:
+        if not state.search_active:
+            state.search_active = True
+            state.search_started_at = current_time
+            state.search_primary_direction = (
+                MOVEMENT_LEFT if state.last_known_error_x < 0.0 else MOVEMENT_RIGHT
+            )
+        search_elapsed = current_time - float(state.search_started_at)
+        if search_elapsed < chase_sec:
+            return state.search_primary_direction, state.last_known_error_x
+
+    state.sweep_latched = True
+    if not state.search_sweep_announced:
+        state.search_sweep_announced = True
+        print("[FaceLock] Face lost — continuous SEARCH sweep (0°↔180°)")
+    return MOVEMENT_SEARCH, state.last_known_error_x
+
+
+def find_locked_track_by_identity(
+    stable_tracks: List[StableFaceTrack],
+    frame: np.ndarray,
+    face_lock: FaceLock,
+    embedder: ArcFaceEmbedderONNX,
+    matcher: FaceDBMatcher,
+) -> Optional[int]:
+    """Re-attach the locked speaker after track-id loss (e.g. during SEARCH)."""
+    best_tid: Optional[int] = None
+    best_dist = float(matcher.dist_thresh) + 1.0
+    for track in stable_tracks:
+        if track.missed_frames > 0:
+            continue
+        aligned, _ = align_face_5pt(frame, track.det.kps, out_size=(112, 112))
+        emb = embedder.embed(aligned)
+        dist = cosine_distance(emb, face_lock.target_emb)
+        if dist <= float(matcher.dist_thresh) and dist < best_dist:
+            best_dist = dist
+            best_tid = track.track_id
+    return best_tid
+
+
 def build_dashboard_status(
     movement_command: str,
     movement_error_x: float,
@@ -562,6 +987,7 @@ def build_dashboard_status(
     fps: Optional[float],
     threshold: float,
     provider_name: str,
+    lock_phase: str = "",
 ) -> Dict[str, object]:
     return {
         "timestamp": time.time(),
@@ -574,6 +1000,13 @@ def build_dashboard_status(
         "fps": round(float(fps), 2) if fps is not None else None,
         "threshold": round(float(threshold), 3),
         "provider": provider_name,
+        "phase": (
+            LOCK_PHASE_CENTERING
+            if lock_phase == LOCK_PHASE_STOP_HOLD
+            else (lock_phase or (LOCK_PHASE_LOCATING if face_lock and not locked_face_found else ""))
+        ),
+        "searching": lock_phase == LOCK_PHASE_LOCATING,
+        "centering": lock_phase in (LOCK_PHASE_CENTERING, LOCK_PHASE_STOP_HOLD),
     }
 
 
@@ -587,11 +1020,13 @@ class MqttMovementPublisher:
         client_id: str,
         min_publish_interval: float = 0.15,
         status_min_publish_interval: float = 0.25,
+        keepalive_interval: float = 0.4,
     ):
         self.topic = topic
         self.status_topic = status_topic
         self.min_publish_interval = float(max(0.0, min_publish_interval))
         self.status_min_publish_interval = float(max(0.0, status_min_publish_interval))
+        self.keepalive_interval = float(max(0.1, keepalive_interval))
         self.last_command: Optional[str] = None
         self.last_publish_at = 0.0
         self.last_status_publish_at = 0.0
@@ -631,19 +1066,32 @@ class MqttMovementPublisher:
 
     def publish(self, command: str, force: bool = False):
         now = time.time()
+        active_motion = command in (MOVEMENT_LEFT, MOVEMENT_RIGHT, MOVEMENT_SEARCH)
+        keepalive_due = (
+            active_motion
+            and self.last_command == command
+            and (now - self.last_publish_at) >= self.keepalive_interval
+        )
         if (
             not force
+            and not keepalive_due
             and command == self.last_command
             and (now - self.last_publish_at) < self.min_publish_interval
         ):
             return
         if not self.connected:
+            if force or command in (MOVEMENT_LEFT, MOVEMENT_RIGHT, MOVEMENT_SEARCH):
+                if now - getattr(self, "_last_connect_warn_at", 0.0) >= 5.0:
+                    self._last_connect_warn_at = now
+                    print("[MQTT] Not connected — movement commands are not reaching the ESP")
             return
 
         info = self.client.publish(self.topic, payload=command, qos=0, retain=False)
         if info.rc == mqtt.MQTT_ERR_SUCCESS:
             self.last_command = command
             self.last_publish_at = now
+        elif command in (MOVEMENT_LEFT, MOVEMENT_RIGHT, MOVEMENT_SEARCH):
+            print(f"[MQTT] Publish failed for {command} (rc={info.rc})")
 
     def publish_status(self, status: Dict[str, object], force: bool = False):
         now = time.time()
@@ -666,6 +1114,8 @@ class MqttMovementPublisher:
 
 
 def parse_args() -> argparse.Namespace:
+    tracking = get_tracking_config()
+    perf = get_performance_config()
     parser = argparse.ArgumentParser(
         description="Face lock tracking with MQTT direction publishing for ESP8266 servo control.",
     )
@@ -689,38 +1139,128 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--deadzone-px",
         type=float,
-        default=80.0,
+        default=float(tracking["deadzone_px"]),
         help="Horizontal pixel deadzone around frame center for CENTER command.",
     )
     parser.add_argument(
         "--center-exit-hysteresis-px",
         type=float,
-        default=30.0,
+        default=float(tracking["center_exit_hysteresis_px"]),
         help="Extra pixels required to leave CENTER and start LEFT/RIGHT movement.",
     )
     parser.add_argument(
         "--error-smooth-alpha",
         type=float,
-        default=0.35,
+        default=float(tracking["error_smooth_alpha"]),
         help="EMA smoothing factor for horizontal error (0..1). Lower = smoother.",
     )
     parser.add_argument(
         "--command-confirm-frames",
         type=int,
-        default=2,
+        default=int(tracking["command_confirm_frames"]),
         help="How many consecutive frames are needed before changing LEFT/RIGHT/CENTER.",
+    )
+    parser.add_argument(
+        "--loss-hold-sec",
+        type=float,
+        default=float(tracking["loss_hold_sec"]),
+        help="Keep last track command briefly when the locked face drops out.",
     )
     parser.add_argument(
         "--search-delay-sec",
         type=float,
-        default=0.8,
-        help="Delay before sending SEARCH after the locked face is temporarily lost.",
+        default=float(tracking["search_delay_sec"]),
+        help="Delay before sweep-search after the locked face is lost.",
+    )
+    parser.add_argument(
+        "--search-chase-sec",
+        type=float,
+        default=float(tracking.get("search_chase_sec", 1.2)),
+        help="Seconds to pan toward last known face direction before full sweep.",
+    )
+    parser.add_argument(
+        "--stop-hold-frames",
+        type=int,
+        default=int(tracking.get("stop_hold_frames", 18)),
+        help="Frames to hold CENTER after search reacquire before centering glide.",
+    )
+    parser.add_argument(
+        "--centering-lock-frames",
+        type=int,
+        default=int(tracking.get("centering_lock_frames", 12)),
+        help="Consecutive centered frames before TRACKING phase.",
+    )
+    parser.add_argument(
+        "--centering-error-alpha",
+        type=float,
+        default=float(tracking.get("centering_error_alpha", 0.25)),
+        help="Smoothing during CENTERING phase (0..1).",
+    )
+    parser.add_argument(
+        "--centering-confirm-frames",
+        type=int,
+        default=int(tracking.get("centering_confirm_frames", 3)),
+        help="Frames to confirm LEFT/RIGHT during CENTERING.",
+    )
+    parser.add_argument(
+        "--centering-soft-zone-px",
+        type=float,
+        default=float(tracking.get("centering_soft_zone_px", 55.0)),
+        help="Inside this error band, emit CENTER only (no micro-jitter).",
+    )
+    parser.add_argument(
+        "--centering-slow-zone-px",
+        type=float,
+        default=float(tracking.get("centering_slow_zone_px", 95.0)),
+        help="Between soft and slow zone, pulse LEFT/RIGHT every few frames.",
+    )
+    parser.add_argument(
+        "--tracking-soft-zone-px",
+        type=float,
+        default=float(tracking.get("tracking_soft_zone_px", 62.0)),
+        help="Wider soft zone during TRACKING for gentle follow.",
+    )
+    parser.add_argument(
+        "--slow-pulse-interval-frames",
+        type=int,
+        default=int(tracking.get("slow_pulse_interval_frames", 3)),
+        help="Frame interval for pulsed LEFT/RIGHT in the slow error zone.",
+    )
+    parser.add_argument(
+        "--lock-timeout-sec",
+        type=float,
+        default=float(tracking.get("lock_timeout_sec", 0.0)),
+        help="Auto-unlock after N seconds without seeing the locked face (0 = never).",
     )
     parser.add_argument(
         "--mqtt-min-interval",
         type=float,
-        default=0.15,
-        help="Minimum seconds between repeated identical MQTT commands.",
+        default=float(tracking["mqtt_min_interval"]),
+        help="Minimum seconds between repeated identical MQTT commands during TRACKING.",
+    )
+    parser.add_argument(
+        "--mqtt-centering-min-interval",
+        type=float,
+        default=float(tracking.get("mqtt_centering_min_interval", 0.15)),
+        help="Slower MQTT pacing during STOP_HOLD and CENTERING.",
+    )
+    parser.add_argument(
+        "--mqtt-keepalive-sec",
+        type=float,
+        default=float(tracking["mqtt_keepalive_sec"]),
+        help="Republish active LEFT/RIGHT commands to keep the servo moving smoothly.",
+    )
+    parser.add_argument(
+        "--mqtt-search-keepalive-sec",
+        type=float,
+        default=float(tracking.get("mqtt_search_keepalive_sec", 1.0)),
+        help="Republish SEARCH while face is lost (ESP also sweeps autonomously).",
+    )
+    parser.add_argument(
+        "--mqtt-search-min-interval",
+        type=float,
+        default=float(tracking.get("mqtt_search_min_interval", 0.25)),
+        help="Minimum seconds between identical SEARCH publishes.",
     )
     parser.add_argument(
         "--mqtt-status-min-interval",
@@ -732,6 +1272,40 @@ def parse_args() -> argparse.Namespace:
         "--disable-mqtt",
         action="store_true",
         help="Run face lock tracking without MQTT publishing.",
+    )
+    parser.add_argument(
+        "--camera-index",
+        type=int,
+        default=get_camera_index(),
+        help="OpenCV camera index (default from config/face_locking.json).",
+    )
+    parser.add_argument(
+        "--provider",
+        default=str(perf.get("onnx_provider", "auto")),
+        help="ONNX provider: auto, cpu, cuda, dml (default from config performance.onnx_provider).",
+    )
+    parser.add_argument(
+        "--max-faces",
+        type=int,
+        default=int(perf.get("max_faces", 2)),
+        help="Maximum faces to detect per frame.",
+    )
+    parser.add_argument(
+        "--detect-scale",
+        type=float,
+        default=float(perf.get("detect_scale", 0.75)),
+        help="Haar detect downscale factor (0.35-1.0). Lower = faster.",
+    )
+    parser.add_argument(
+        "--embed-interval",
+        type=int,
+        default=int(perf.get("embed_interval_frames", 2)),
+        help="Run ArcFace every N frames on non-priority tracks.",
+    )
+    parser.add_argument(
+        "--show-thumbnails",
+        action="store_true",
+        help="Draw aligned-face preview thumbnails (slower).",
     )
     return parser.parse_args()
 
@@ -757,15 +1331,30 @@ def main():
     args.command_confirm_frames = int(max(1, args.command_confirm_frames))
     args.search_delay_sec = float(max(0.0, args.search_delay_sec))
     args.mqtt_min_interval = float(max(0.0, args.mqtt_min_interval))
+    args.mqtt_centering_min_interval = float(max(0.0, args.mqtt_centering_min_interval))
     args.mqtt_status_min_interval = float(max(0.0, args.mqtt_status_min_interval))
+    args.stop_hold_frames = int(max(1, args.stop_hold_frames))
+    args.slow_pulse_interval_frames = int(max(2, args.slow_pulse_interval_frames))
+    args.mqtt_keepalive_sec = float(max(0.1, args.mqtt_keepalive_sec))
+    args.mqtt_search_keepalive_sec = float(max(0.5, args.mqtt_search_keepalive_sec))
+    args.mqtt_search_min_interval = float(max(0.0, args.mqtt_search_min_interval))
     args.center_exit_hysteresis_px = float(max(0.0, args.center_exit_hysteresis_px))
+    args.loss_hold_sec = float(max(0.0, args.loss_hold_sec))
+    args.search_chase_sec = float(max(0.1, args.search_chase_sec))
+    args.lock_timeout_sec = float(max(0.0, args.lock_timeout_sec))
+    perf_cfg = get_performance_config()
+    if "--show-thumbnails" not in sys.argv:
+        args.show_thumbnails = bool(perf_cfg.get("show_thumbnails", False))
     db_path = Path("data/db/face_db.npz")
     os.makedirs("logs", exist_ok=True)
     
-    # Select execution provider (CPU/GPU)
-    providers = select_provider_interactive()
+    provider_arg = str(args.provider or perf_cfg.get("onnx_provider", "auto")).strip().lower()
+    if provider_arg == "interactive":
+        providers = select_provider_interactive()
+    else:
+        providers = select_providers_from_arg(provider_arg)
     provider_name = get_provider_display_name(providers)
-    print(f"\nUsing: {provider_name}")
+    print(f"\nUsing: {provider_name} (provider={provider_arg})")
     
     # Note about CUDA warnings
     if "CUDAExecutionProvider" in providers and providers[0] == "CUDAExecutionProvider":
@@ -777,6 +1366,13 @@ def main():
     det = HaarFaceMesh5pt(
         min_size=(70, 70),
         debug=False,
+        detect_scale=float(args.detect_scale),
+        haar_scale_factor=float(perf_cfg.get("haar_scale_factor", 1.15)),
+        haar_min_neighbors=int(perf_cfg.get("haar_min_neighbors", 4)),
+    )
+    print(
+        f"Performance: max_faces={args.max_faces}, detect_scale={args.detect_scale:.2f}, "
+        f"embed_interval={args.embed_interval}, thumbnails={args.show_thumbnails}"
     )
     embedder = ArcFaceEmbedderONNX(
         model_path="models/embedder_arcface.onnx",
@@ -793,9 +1389,9 @@ def main():
     # Default threshold 0.40 for better recall (can be adjusted with +/-)
     matcher = FaceDBMatcher(db=db, dist_thresh=0.40)
     
-    cap = cv2.VideoCapture(1)
-    if not cap.isOpened():
-        print("Camera not available")
+    cap = open_camera(args.camera_index)
+    if cap is None:
+        print(camera_open_error_message(args.camera_index))
         det.close()
         return
     
@@ -803,10 +1399,10 @@ def main():
     # Common resolutions: 640x480, 1280x720, 1920x1080
     # With GPU acceleration, higher resolution improves detection quality
     # You can adjust these values based on your camera capabilities
-    camera_width = 1280  # Try 1920 for Full HD if your camera supports it
-    camera_height = 720  # Try 1080 for Full HD if your camera supports it
+    camera_width, camera_height = get_camera_size()
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, camera_width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, camera_height)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     
     # Verify actual resolution (camera may not support requested resolution)
     actual_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
@@ -818,8 +1414,16 @@ def main():
     print(f"\nRecognize (multi-face) - Using {provider_name}")
     print("Controls: q=quit, r=reload DB, +/- threshold, d=debug overlay")
     print("          LEFT/RIGHT arrows (or a/f keys) to select face, l=lock/unlock selected face")
+    net_cfg = load_config()
+    net_iface = str(net_cfg.get("mqtt_network_interface", "") or "").strip()
+    detected_ip = detect_interface_ipv4(net_iface) if net_iface else None
+    print(f"MQTT broker IP (for ESP8266): {args.mqtt_broker}:{args.mqtt_port}")
+    if net_iface:
+        print(f"Network interface: {net_iface}" + (f" -> {detected_ip}" if detected_ip else " (IP not detected)"))
+    if detected_ip and args.mqtt_broker != detected_ip:
+        print(f"[MQTT] Warning: broker arg {args.mqtt_broker} differs from {net_iface} IP {detected_ip}")
     print(
-        f"MQTT movement topic: {args.mqtt_topic} @ {args.mqtt_broker}:{args.mqtt_port}"
+        f"MQTT movement topic: {args.mqtt_topic}"
         if not args.disable_mqtt
         else "MQTT movement publishing disabled"
     )
@@ -831,11 +1435,7 @@ def main():
     show_debug = False
     movement_command = MOVEMENT_IDLE
     movement_error_x = 0.0
-    filtered_error_x: Optional[float] = None
-    stable_track_command = MOVEMENT_CENTER
-    pending_track_command: Optional[str] = None
-    pending_track_count = 0
-    face_missing_since: Optional[float] = None
+    motion_state = TrackingMotionState()
     mqtt_publisher: Optional[MqttMovementPublisher] = None
 
     if args.disable_mqtt:
@@ -852,6 +1452,7 @@ def main():
                 client_id=args.mqtt_client_id,
                 min_publish_interval=args.mqtt_min_interval,
                 status_min_publish_interval=args.mqtt_status_min_interval,
+                keepalive_interval=args.mqtt_keepalive_sec,
             )
             mqtt_publisher.publish(MOVEMENT_IDLE, force=True)
         except Exception as e:
@@ -860,30 +1461,37 @@ def main():
     
     # Face locking state
     face_lock: Optional[FaceLock] = None
-    max_timeout = 40.0  # seconds before unlocking if face is lost
+    lock_timeout_sec = float(args.lock_timeout_sec)
     
-    # Face selection for locking (when multiple faces present)
-    selected_face_index: Optional[int] = None  # Index of currently selected face (None = auto-select first)
-    potential_face_to_lock: Optional[Tuple[str, np.ndarray, np.ndarray]] = None  # (name, emb, kps) of selected face
-    
-    # Temporal smoothing for better accuracy (average recent embeddings per face)
-    # Maps face_id -> list of recent embeddings (max smoothing_window)
-    face_embedding_history: Dict[int, List[np.ndarray]] = {}
-    smoothing_window = 5  # Number of frames to average
+    # Face selection for locking (stable track id, not frame index)
+    selected_track_id: Optional[int] = None
+    locked_track_id: Optional[int] = None
+    potential_face_to_lock: Optional[Tuple[str, np.ndarray, np.ndarray]] = None
 
-    # Additional label smoothing to reduce flicker in displayed names.
-    # Maps face_id -> recent predicted labels (e.g., ["Alice", "Alice", "Unknown", ...])
-    face_label_history: Dict[int, List[str]] = {}
-    label_smoothing_window = 7  # More frames here = more stable, slightly slower to react
+    ui_cfg = get_ui_config()
+    face_stabilizer = FaceTrackStabilizer(
+        bbox_alpha=float(ui_cfg["bbox_smooth_alpha"]),
+        kps_alpha=float(ui_cfg["kps_smooth_alpha"]),
+        match_max_px=float(ui_cfg["track_match_max_px"]),
+        max_missed_frames=int(ui_cfg.get("track_max_missed_frames", 8)),
+    )
+    smoothing_window = int(ui_cfg["embedding_smooth_window"])
+    label_smoothing_window = int(ui_cfg["label_smooth_window"])
+    frame_idx = 0
+    prev_movement_command = MOVEMENT_IDLE
+    prev_lock_phase = ""
     
     try:
         while True:
             ok, frame = cap.read()
             if not ok:
                 break
+            frame_idx += 1
+            h, w = frame.shape[:2]
             
-            faces = det.detect(frame, max_faces=5)
-            vis = frame.copy()
+            raw_faces = det.detect(frame, max_faces=int(args.max_faces))
+            stable_tracks = face_stabilizer.update(raw_faces, w, h)
+            vis = frame
             
             # compute fps
             frames += 1
@@ -893,8 +1501,6 @@ def main():
                 frames = 0
                 t0 = time.time()
             
-            # draw + recognize each face
-            h, w = vis.shape[:2]
             thumb = 112
             pad = 8
             x0 = w - thumb - pad
@@ -903,91 +1509,53 @@ def main():
             
             # Check if we should unlock due to timeout
             current_time = time.time()
-            if face_lock and (current_time - face_lock.last_seen) > max_timeout:
+            if (
+                lock_timeout_sec > 0.0
+                and face_lock
+                and (current_time - face_lock.last_seen) > lock_timeout_sec
+            ):
                 save_action_history(face_lock.target_name, face_lock.history)
                 print(f"[FaceLock] Timeout - Unlocked {face_lock.target_name}")
                 face_lock = None
-                selected_face_index = None
+                selected_track_id = None
+                locked_track_id = None
                 potential_face_to_lock = None
-                filtered_error_x = None
-                stable_track_command = MOVEMENT_CENTER
-                pending_track_command = None
-                pending_track_count = 0
-                face_missing_since = None
+                motion_state = TrackingMotionState()
                 if mqtt_publisher is not None:
                     mqtt_publisher.publish(MOVEMENT_IDLE, force=True)
             
-            # Clean up embedding / label history for faces that disappeared
-            active_face_ids = set(range(len(faces)))
-            face_embedding_history = {k: v for k, v in face_embedding_history.items() if k in active_face_ids}
-            face_label_history = {k: v for k, v in face_label_history.items() if k in active_face_ids}
-            
-            # Reset selection if selected face disappeared
-            if selected_face_index is not None and selected_face_index >= len(faces):
-                selected_face_index = None
+            active_track_ids = {t.track_id for t in stable_tracks}
+            if selected_track_id is not None and selected_track_id not in active_track_ids:
+                selected_track_id = None
                 potential_face_to_lock = None
 
             locked_face_found = False
             locked_face_kps: Optional[np.ndarray] = None
+
+            if face_lock:
+                need_reacquire = (
+                    locked_track_id is None or locked_track_id not in active_track_ids
+                )
+                if need_reacquire and stable_tracks:
+                    reacquired = find_locked_track_by_identity(
+                        stable_tracks, frame, face_lock, embedder, matcher
+                    )
+                    if reacquired is not None:
+                        print("[FaceLock] Located — STOP_HOLD then CENTERING")
+                        locked_track_id = reacquired
+                        _enter_stop_hold_phase(motion_state, int(args.stop_hold_frames))
             
-            for i, f in enumerate(faces):
-                cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), (0, 255, 0), 2)
-                for (x, y) in f.kps.astype(int):
-                    cv2.circle(vis, (int(x), int(y)), 2, (0, 255, 0), -1)
-                
-                # align -> embed -> temporal smoothing -> match
-                aligned, _ = align_face_5pt(frame, f.kps, out_size=(112, 112))
-                emb_raw = embedder.embed(aligned)
-                
-                # Temporal smoothing: average recent embeddings for this face
-                if i not in face_embedding_history:
-                    face_embedding_history[i] = []
-                face_embedding_history[i].append(emb_raw)
-                if len(face_embedding_history[i]) > smoothing_window:
-                    face_embedding_history[i].pop(0)
-                
-                # Average embeddings and L2-normalize
-                if len(face_embedding_history[i]) > 0:
-                    emb_stack = np.stack(face_embedding_history[i], axis=0)
-                    emb_smooth = emb_stack.mean(axis=0)
-                    emb_smooth = emb_smooth / (np.linalg.norm(emb_smooth) + 1e-12)
-                    emb = emb_smooth.astype(np.float32)
-                else:
-                    emb = emb_raw
-                
-                mr = matcher.match(emb)
-
-                # -----------------------------
-                # Label smoothing (majority vote)
-                # -----------------------------
-                raw_label = mr.name if mr.name is not None and mr.accepted else "Unknown"
-                if i not in face_label_history:
-                    face_label_history[i] = []
-                face_label_history[i].append(raw_label)
-                if len(face_label_history[i]) > label_smoothing_window:
-                    face_label_history[i].pop(0)
-
-                hist = face_label_history[i]
-                if hist:
-                    # Majority label in recent history
-                    uniq = set(hist)
-                    majority_label = max(uniq, key=hist.count)
-                    unknown_count = hist.count("Unknown")
-                    unknown_ratio = unknown_count / len(hist)
-
-                    # Only show a name if it dominates recent history and
-                    # there aren't too many 'Unknown' frames.
-                    if majority_label != "Unknown" and unknown_ratio < 0.5:
-                        stable_label = majority_label
-                    else:
-                        stable_label = "Unknown"
-                else:
-                    stable_label = raw_label
-                
-                # Check if this is our locked face
+            for display_idx, track in enumerate(stable_tracks, start=1):
+                f = track.det
+                tid = track.track_id
                 is_locked_face = False
-                if face_lock and mr.name == face_lock.target_name and mr.accepted:
-                    # Update face lock with new position and detect actions
+                aligned: Optional[np.ndarray] = None
+                emb: Optional[np.ndarray] = None
+
+                # Locked mode: only track position for the locked face (skip ArcFace).
+                if face_lock and locked_track_id is not None and tid == locked_track_id:
+                    if track.missed_frames > 0:
+                        continue
                     actions = face_lock.update_position(f.kps)
                     face_lock.history.extend(actions)
                     for action in actions:
@@ -995,26 +1563,91 @@ def main():
                     is_locked_face = True
                     locked_face_found = True
                     locked_face_kps = f.kps.copy()
+                    label = face_lock.target_name
+                    line1 = f"{label} (LOCKED)"
+                    line2 = "tracking"
+                    mr_accepted = True
+                elif face_lock and locked_track_id is not None:
+                    continue
+                elif (
+                    not face_lock
+                    and selected_track_id is not None
+                    and tid != selected_track_id
+                ):
+                    cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), (120, 120, 120), 1)
+                    continue
+                else:
+                    priority_track = (
+                        selected_track_id is None or tid == selected_track_id
+                    )
+                    use_cache = (
+                        not priority_track
+                        and track.cached_emb is not None
+                        and (frame_idx % max(1, int(args.embed_interval))) != 0
+                    )
+                    if use_cache:
+                        emb = track.cached_emb
+                        stable_label = track.cached_label
+                        line2 = track.cached_line2
+                        mr_accepted = track.cached_accepted
+                    else:
+                        aligned, _ = align_face_5pt(frame, f.kps, out_size=(112, 112))
+                        emb_raw = embedder.embed(aligned)
+                        track.embedding_history.append(emb_raw)
+                        if len(track.embedding_history) > smoothing_window:
+                            track.embedding_history.pop(0)
+                        if track.embedding_history:
+                            emb_stack = np.stack(track.embedding_history, axis=0)
+                            emb_smooth = emb_stack.mean(axis=0)
+                            emb_smooth = emb_smooth / (np.linalg.norm(emb_smooth) + 1e-12)
+                            emb = emb_smooth.astype(np.float32)
+                        else:
+                            emb = emb_raw
+                        mr = matcher.match(emb)
+                        raw_label = mr.name if mr.name is not None and mr.accepted else "Unknown"
+                        track.label_history.append(raw_label)
+                        if len(track.label_history) > label_smoothing_window:
+                            track.label_history.pop(0)
+                        hist = track.label_history
+                        if hist:
+                            uniq = set(hist)
+                            majority_label = max(uniq, key=hist.count)
+                            unknown_count = hist.count("Unknown")
+                            unknown_ratio = unknown_count / len(hist)
+                            if majority_label != "Unknown" and unknown_ratio < 0.5:
+                                stable_label = majority_label
+                            else:
+                                stable_label = "Unknown"
+                        else:
+                            stable_label = raw_label
+                        track.cached_label = stable_label
+                        track.cached_line2 = f"dist={mr.distance:.3f} sim={mr.similarity:.3f}"
+                        track.cached_accepted = mr.accepted
+                        track.cached_emb = emb
+                        line2 = track.cached_line2
+                        mr_accepted = mr.accepted
+
+                    label = track.cached_label if use_cache else stable_label
+                    line1 = label
+                    status = ""
                 
-                # label (use smoothed/stable label for display to reduce flicker)
-                label = stable_label
-                status = " (LOCKED)" if is_locked_face else ""
-                line1 = f"{label}{status}"
-                line2 = f"dist={mr.distance:.3f} sim={mr.similarity:.3f}"
+                is_selected = (selected_track_id == tid) if selected_track_id is not None else False
                 
-                # Determine if this face is selected for locking
-                is_selected = (selected_face_index == i) if selected_face_index is not None else False
-                
-                # Auto-select first recognized face if no manual selection
-                if selected_face_index is None and not face_lock and mr.name and mr.accepted:
-                    selected_face_index = i
+                if (
+                    selected_track_id is None
+                    and not face_lock
+                    and emb is not None
+                    and mr_accepted
+                    and label != "Unknown"
+                ):
+                    selected_track_id = tid
                     is_selected = True
-                    potential_face_to_lock = (mr.name, emb, f.kps)
+                    potential_face_to_lock = (label, emb, f.kps)
                 
                 # Update potential lock target if this is the selected face
-                if is_selected and not face_lock:
-                    if mr.name and mr.accepted:
-                        potential_face_to_lock = (mr.name, emb, f.kps)
+                if is_selected and not face_lock and emb is not None:
+                    if mr_accepted and label != "Unknown":
+                        potential_face_to_lock = (label, emb, f.kps)
                     else:
                         potential_face_to_lock = None
                 
@@ -1031,7 +1664,7 @@ def main():
                     cv2.circle(vis, (f.x1 + 15, f.y1 + 15), 8, color, -1)
                     draw_text_with_shadow(vis, "SELECTED", (f.x1, f.y2 + 25), 0.65, color, 1, font=cv2.FONT_HERSHEY_DUPLEX)
                 else:
-                    color = (0, 255, 0) if mr.accepted else (0, 0, 255)
+                    color = (0, 255, 0) if mr_accepted else (0, 0, 255)
                     border_thickness = 2
                     cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), color, border_thickness)
                 
@@ -1045,11 +1678,11 @@ def main():
                     draw_text_with_shadow(vis, hint_text, (f.x1, f.y2 + 45), 0.65, (255, 255, 0), 1, font=cv2.FONT_HERSHEY_DUPLEX)
                 
                 # aligned preview thumbnails (stack)
-                if y0 + thumb <= h and shown < 4:
+                if args.show_thumbnails and aligned is not None and y0 + thumb <= h and shown < 4:
                     vis[y0:y0 + thumb, x0:x0 + thumb] = aligned
                     draw_text_with_shadow(
                         vis,
-                        f"{i+1}:{label}",
+                        f"{display_idx}:{label}",
                         (x0, y0 - 6),
                         0.6,
                         color,
@@ -1063,71 +1696,78 @@ def main():
                     dbg = f"kpsLeye=({f.kps[0,0]:.0f},{f.kps[0,1]:.0f})"
                     draw_text_with_shadow(vis, dbg, (10, h - 20), 0.65, (255, 255, 255), 1, font=cv2.FONT_HERSHEY_DUPLEX)
 
-            # Movement command for ESP servo
-            if face_lock and locked_face_found and locked_face_kps is not None:
-                face_missing_since = None
-                raw_error_x = compute_face_error_x(locked_face_kps, frame_width=w)
-                if filtered_error_x is None:
-                    filtered_error_x = raw_error_x
-                else:
-                    filtered_error_x = (
-                        args.error_smooth_alpha * raw_error_x
-                        + (1.0 - args.error_smooth_alpha) * filtered_error_x
-                    )
-                movement_error_x = float(filtered_error_x)
-
-                desired_track_command = command_from_error_with_hysteresis(
-                    error_x=movement_error_x,
+            # Movement command for ESP servo (smooth track / hold / directed search)
+            if face_lock:
+                movement_command, movement_error_x = resolve_locked_movement(
+                    face_lock=face_lock,
+                    locked_face_found=locked_face_found,
+                    locked_face_kps=locked_face_kps,
+                    frame_width=w,
+                    current_time=current_time,
+                    state=motion_state,
                     deadzone_px=args.deadzone_px,
                     center_exit_hysteresis_px=args.center_exit_hysteresis_px,
-                    previous_command=stable_track_command,
+                    error_smooth_alpha=args.error_smooth_alpha,
+                    command_confirm_frames=args.command_confirm_frames,
+                    loss_hold_sec=args.loss_hold_sec,
+                    search_delay_sec=args.search_delay_sec,
+                    search_chase_sec=args.search_chase_sec,
+                    stop_hold_frames=int(args.stop_hold_frames),
+                    centering_lock_frames=int(args.centering_lock_frames),
+                    centering_error_alpha=float(args.centering_error_alpha),
+                    centering_confirm_frames=int(args.centering_confirm_frames),
+                    centering_soft_zone_px=float(args.centering_soft_zone_px),
+                    centering_slow_zone_px=float(args.centering_slow_zone_px),
+                    tracking_soft_zone_px=float(args.tracking_soft_zone_px),
+                    slow_pulse_interval=int(args.slow_pulse_interval_frames),
                 )
-
-                if desired_track_command == stable_track_command:
-                    pending_track_command = None
-                    pending_track_count = 0
-                else:
-                    if pending_track_command == desired_track_command:
-                        pending_track_count += 1
-                    else:
-                        pending_track_command = desired_track_command
-                        pending_track_count = 1
-                    if pending_track_count >= args.command_confirm_frames:
-                        stable_track_command = desired_track_command
-                        pending_track_command = None
-                        pending_track_count = 0
-
-                movement_command = stable_track_command
-            elif face_lock:
-                if face_missing_since is None:
-                    face_missing_since = current_time
-                lost_for = current_time - face_missing_since
-                if lost_for < args.search_delay_sec:
-                    movement_command = MOVEMENT_CENTER
-                else:
-                    movement_command = MOVEMENT_SEARCH
-                movement_error_x = 0.0
             else:
-                filtered_error_x = None
-                stable_track_command = MOVEMENT_CENTER
-                pending_track_command = None
-                pending_track_count = 0
-                face_missing_since = None
+                motion_state = TrackingMotionState()
                 movement_command = MOVEMENT_IDLE
                 movement_error_x = 0.0
 
             if mqtt_publisher is not None:
-                mqtt_publisher.publish(movement_command)
+                if motion_state.lock_phase in (LOCK_PHASE_STOP_HOLD, LOCK_PHASE_CENTERING):
+                    mqtt_publisher.min_publish_interval = float(args.mqtt_centering_min_interval)
+                    mqtt_publisher.keepalive_interval = float(args.mqtt_keepalive_sec)
+                elif movement_command == MOVEMENT_SEARCH:
+                    mqtt_publisher.min_publish_interval = float(args.mqtt_search_min_interval)
+                    mqtt_publisher.keepalive_interval = float(args.mqtt_search_keepalive_sec)
+                else:
+                    mqtt_publisher.min_publish_interval = float(args.mqtt_min_interval)
+                    mqtt_publisher.keepalive_interval = float(args.mqtt_keepalive_sec)
+
+                entered_stop_hold = (
+                    prev_lock_phase != LOCK_PHASE_STOP_HOLD
+                    and motion_state.lock_phase == LOCK_PHASE_STOP_HOLD
+                )
+                entering_search_motion = (
+                    movement_command in (MOVEMENT_LEFT, MOVEMENT_RIGHT, MOVEMENT_SEARCH)
+                    and prev_movement_command not in (MOVEMENT_LEFT, MOVEMENT_RIGHT, MOVEMENT_SEARCH)
+                    and motion_state.lock_phase == LOCK_PHASE_LOCATING
+                )
+                force_mqtt = (
+                    (prev_movement_command == MOVEMENT_SEARCH
+                     and movement_command != MOVEMENT_SEARCH)
+                    or entered_stop_hold
+                    or entering_search_motion
+                    or (movement_command == MOVEMENT_SEARCH
+                        and prev_movement_command != MOVEMENT_SEARCH)
+                )
+                mqtt_publisher.publish(movement_command, force=force_mqtt)
+                prev_movement_command = movement_command
+                prev_lock_phase = motion_state.lock_phase
                 mqtt_publisher.publish_status(
                     build_dashboard_status(
                         movement_command=movement_command,
                         movement_error_x=movement_error_x,
                         face_lock=face_lock,
-                        faces_count=len(faces),
+                        faces_count=len(stable_tracks),
                         locked_face_found=locked_face_found,
                         fps=fps,
                         threshold=matcher.dist_thresh,
                         provider_name=provider_name,
+                        lock_phase=motion_state.lock_phase,
                     )
                 )
             
@@ -1142,14 +1782,12 @@ def main():
             y_offset += 40
 
             movement_text = f"MQTT movement: {movement_command}"
-            if movement_command in (MOVEMENT_LEFT, MOVEMENT_RIGHT, MOVEMENT_CENTER):
-                movement_text += f" (err_x={movement_error_x:+.1f}px)"
             draw_text_with_shadow(vis, movement_text, (12, y_offset), 0.62, (180, 220, 255), 1, font=cv2.FONT_HERSHEY_DUPLEX)
             y_offset += 28
             
             # Lock status with enhanced styling
             if face_lock:
-                status_text = f"🔒 LOCKED ON: {face_lock.target_name} (Frames: {face_lock.consecutive_frames})"
+                status_text = f"🔒 LOCKED ON: {face_lock.target_name}"
                 draw_text_box(vis, status_text, (12, y_offset), 0.85, (255, 200, 100), (40, 20, 0), 0.8, 8, cv2.FONT_HERSHEY_DUPLEX)
                 y_offset += 40
                 
@@ -1159,15 +1797,17 @@ def main():
                     action_text = f"Last Action: {last_action.type.name} - {last_action.details}"
                     draw_text_with_shadow(vis, action_text, (12, h - 25), 0.65, (200, 255, 255), 1, font=cv2.FONT_HERSHEY_DUPLEX)
             else:
-                if len(faces) > 1:
-                    if selected_face_index is not None and selected_face_index < len(faces):
-                        status_text = f"👤 Selected face {selected_face_index + 1}/{len(faces)} | ← → to change | 'l' to lock"
+                n_faces = len(stable_tracks)
+                if n_faces > 1:
+                    sel_num = _track_display_index(stable_tracks, selected_track_id) if selected_track_id is not None else None
+                    if sel_num is not None:
+                        status_text = f"👤 Selected face {sel_num}/{n_faces} | ← → to change | 'l' to lock"
                     else:
-                        status_text = f"👥 {len(faces)} faces detected | ← → to select | 'l' to lock"
-                elif len(faces) == 1:
-                    status_text = f"👤 Press 'l' to lock the recognized face"
+                        status_text = f"👥 {n_faces} faces detected | ← → to select | 'l' to lock"
+                elif n_faces == 1:
+                    status_text = "👤 Press 'l' to lock the recognized face"
                 else:
-                    status_text = f"🔍 No faces detected"
+                    status_text = "🔍 No faces detected"
                 draw_text_box(vis, status_text, (12, y_offset), 0.75, (200, 255, 200), (0, 40, 0), 0.7, 6, cv2.FONT_HERSHEY_DUPLEX)
                 y_offset += 40
             
@@ -1185,21 +1825,31 @@ def main():
                 arrow_key = (key_raw >> 8) & 0xFF
             
             if arrow_key == 75 or key == ord('a'):  # Left arrow or 'a' - previous face
-                if not face_lock and len(faces) > 0:
-                    if selected_face_index is None:
-                        selected_face_index = len(faces) - 1
+                if not face_lock and stable_tracks:
+                    if selected_track_id is None:
+                        selected_track_id = stable_tracks[-1].track_id
                     else:
-                        selected_face_index = (selected_face_index - 1) % len(faces)
-                    potential_face_to_lock = None  # Will be updated in next frame
-                    print(f"[FaceSelect] Selected face {selected_face_index + 1}/{len(faces)}")
+                        idx = next(
+                            (i for i, t in enumerate(stable_tracks) if t.track_id == selected_track_id),
+                            0,
+                        )
+                        selected_track_id = stable_tracks[(idx - 1) % len(stable_tracks)].track_id
+                    potential_face_to_lock = None
+                    sel_num = _track_display_index(stable_tracks, selected_track_id)
+                    print(f"[FaceSelect] Selected face {sel_num}/{len(stable_tracks)}")
             elif arrow_key == 77 or key == ord('f'):  # Right arrow or 'f' - next face
-                if not face_lock and len(faces) > 0:
-                    if selected_face_index is None:
-                        selected_face_index = 0
+                if not face_lock and stable_tracks:
+                    if selected_track_id is None:
+                        selected_track_id = stable_tracks[0].track_id
                     else:
-                        selected_face_index = (selected_face_index + 1) % len(faces)
-                    potential_face_to_lock = None  # Will be updated in next frame
-                    print(f"[FaceSelect] Selected face {selected_face_index + 1}/{len(faces)}")
+                        idx = next(
+                            (i for i, t in enumerate(stable_tracks) if t.track_id == selected_track_id),
+                            0,
+                        )
+                        selected_track_id = stable_tracks[(idx + 1) % len(stable_tracks)].track_id
+                    potential_face_to_lock = None
+                    sel_num = _track_display_index(stable_tracks, selected_track_id)
+                    print(f"[FaceSelect] Selected face {sel_num}/{len(stable_tracks)}")
             
             if key == ord("q"):  # Quit
                 break
@@ -1220,13 +1870,10 @@ def main():
                     save_action_history(face_lock.target_name, face_lock.history)
                     print(f"[FaceLock] Unlocked {face_lock.target_name}")
                     face_lock = None
-                    selected_face_index = None
+                    selected_track_id = None
+                    locked_track_id = None
                     potential_face_to_lock = None
-                    filtered_error_x = None
-                    stable_track_command = MOVEMENT_CENTER
-                    pending_track_command = None
-                    pending_track_count = 0
-                    face_missing_since = None
+                    motion_state = TrackingMotionState()
                     if mqtt_publisher is not None:
                         mqtt_publisher.publish(MOVEMENT_IDLE, force=True)
                 # Only allow locking if we have a selected recognized face
@@ -1243,12 +1890,11 @@ def main():
                         current_time,
                         f"Face locked: {name}"
                     ))
-                    filtered_error_x = None
-                    stable_track_command = MOVEMENT_CENTER
-                    pending_track_command = None
-                    pending_track_count = 0
-                    face_missing_since = None
-                    print(f"[FaceLock] Locked onto {name} (face {selected_face_index + 1 if selected_face_index is not None else '?'})")
+                    locked_track_id = selected_track_id
+                    motion_state = TrackingMotionState(lock_phase=LOCK_PHASE_CENTERING)
+                    _enter_centering_phase(motion_state)
+                    sel_num = _track_display_index(stable_tracks, selected_track_id) if selected_track_id is not None else None
+                    print(f"[FaceLock] Locked onto {name} — CENTERING (face {sel_num if sel_num is not None else '?'})")
                     # Keep selection for visual feedback, but locking is done
             
             cv2.imshow("Face Recognition - Press 'q' to quit", vis)

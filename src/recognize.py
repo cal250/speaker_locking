@@ -39,6 +39,7 @@ except Exception as e:
     _MP_IMPORT_ERROR = e
 
 # Reuse your known-good alignment method
+from .config import camera_open_error_message, get_camera_index, open_camera
 from .haar_5pt import align_face_5pt
 from .onnx_providers import select_provider_interactive, get_provider_display_name
 
@@ -240,7 +241,7 @@ class ArcFaceEmbedderONNX:
             img = cv2.resize(img, (self.in_w, self.in_h), interpolation=cv2.INTER_LINEAR)
         rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB).astype(np.float32)
         rgb = (rgb - 127.5) / 128.0
-        x = rgb[None, ...]
+        x = np.transpose(rgb, (2, 0, 1))[None, ...]
         return x.astype(np.float32)
 
     @staticmethod
@@ -558,9 +559,9 @@ def main():
     # Default threshold 0.40 for better recall (can be adjusted with +/-)
     matcher = FaceDBMatcher(db=db, dist_thresh=0.40)
     
-    cap = cv2.VideoCapture(1)
-    if not cap.isOpened():
-        print("Camera not available")
+    cap = open_camera(get_camera_index())
+    if cap is None:
+        print(camera_open_error_message(get_camera_index()))
         det.close()
         return
     

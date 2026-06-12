@@ -62,7 +62,7 @@ class ArcFaceEmbedderONNX:
             aligned_bgr = cv2.resize(aligned_bgr, (self.in_w, self.in_h))
         rgb = cv2.cvtColor(aligned_bgr, cv2.COLOR_BGR2RGB).astype(np.float32)
         rgb = (rgb - 127.5) / 128.0
-        x = rgb[None, ...]
+        x = np.transpose(rgb, (2, 0, 1))[None, ...]
         return x.astype(np.float32)
 
     @staticmethod

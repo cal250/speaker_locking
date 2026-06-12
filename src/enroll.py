@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
+from .config import camera_open_error_message, get_camera_index, open_camera
 from .haar_5pt import Haar5ptDetector, align_face_5pt
 from .embed import ArcFaceEmbedderONNX
 
@@ -231,9 +232,9 @@ def main():
     
     auto = False
     last_auto = 0.0
-    cap = cv2.VideoCapture(1)
-    if not cap.isOpened():
-        raise RuntimeError("Failed to open camera.")
+    cap = open_camera(get_camera_index())
+    if cap is None:
+        raise RuntimeError(camera_open_error_message(get_camera_index()))
     
     cv2.namedWindow(cfg.window_main, cv2.WINDOW_NORMAL)
     cv2.namedWindow(cfg.window_aligned, cv2.WINDOW_NORMAL)

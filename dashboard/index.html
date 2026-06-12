@@ -3,27 +3,34 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Vision Control - Face Servo MQTT Dashboard</title>
+    <title>FaceLock Command — bankai/sambonzakura</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;600;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
     <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
     <style>
         :root {
-            --bg: #101114;
-            --panel: #f6f0e8;
-            --panel-2: #e8eef0;
-            --ink: #15171a;
-            --muted: #6d747c;
-            --line: rgba(21, 23, 26, 0.16);
-            --green: #1f9d63;
-            --amber: #d5891d;
-            --blue: #2f6fd6;
-            --red: #ca3f3f;
-            --steel: #78818b;
-            --radius: 8px;
-            --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
-            --sans: "Plus Jakarta Sans", system-ui, sans-serif;
+            --bg0: #07090d;
+            --bg1: #0e1219;
+            --bg2: #151b26;
+            --bg3: #1c2433;
+            --line: rgba(255, 255, 255, 0.08);
+            --line-strong: rgba(255, 255, 255, 0.14);
+            --text: #eef2f8;
+            --muted: #8b95a8;
+            --dim: #5c6678;
+            --accent: #3dd6c6;
+            --left: #f0a500;
+            --right: #4d8dff;
+            --center: #3dd68c;
+            --search: #ff5c6a;
+            --idle: #6b7588;
+            --locked: #c4a0ff;
+            --radius: 14px;
+            --radius-sm: 10px;
+            --shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+            --sans: "DM Sans", system-ui, sans-serif;
+            --mono: "JetBrains Mono", ui-monospace, monospace;
         }
 
         * { box-sizing: border-box; }
@@ -32,242 +39,536 @@
             margin: 0;
             min-height: 100vh;
             font-family: var(--sans);
-            color: var(--ink);
+            color: var(--text);
             background:
-                linear-gradient(90deg, rgba(255,255,255,0.03) 1px, transparent 1px),
-                linear-gradient(rgba(255,255,255,0.03) 1px, transparent 1px),
-                var(--bg);
-            background-size: 40px 40px;
+                radial-gradient(1200px 600px at 10% -10%, rgba(61, 214, 198, 0.12), transparent 55%),
+                radial-gradient(900px 500px at 100% 0%, rgba(77, 141, 255, 0.1), transparent 50%),
+                linear-gradient(180deg, var(--bg0), var(--bg1));
         }
 
-        .shell {
-            width: min(1180px, calc(100% - 32px));
+        .app {
+            width: min(1280px, calc(100% - 32px));
             margin: 0 auto;
-            padding: 24px 0;
+            padding: 28px 0 40px;
         }
 
-        header {
-            display: grid;
-            grid-template-columns: 1fr auto;
-            gap: 16px;
-            align-items: center;
-            color: #f7f2ea;
-            margin-bottom: 18px;
+        /* Header */
+        .topbar {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 20px;
+            margin-bottom: 28px;
+        }
+
+        .brand-kicker {
+            font-family: var(--mono);
+            font-size: 0.72rem;
+            letter-spacing: 0.14em;
+            text-transform: uppercase;
+            color: var(--accent);
+            margin-bottom: 8px;
         }
 
         h1 {
             margin: 0;
-            font-size: clamp(1.7rem, 4vw, 3.8rem);
-            line-height: 0.95;
-            letter-spacing: 0;
+            font-size: clamp(1.75rem, 4vw, 2.6rem);
+            font-weight: 700;
+            letter-spacing: -0.03em;
         }
 
-        .subtitle {
+        .brand-sub {
             margin-top: 8px;
-            color: rgba(247, 242, 234, 0.68);
-            font-family: var(--mono);
-            font-size: 0.82rem;
-        }
-
-        .pill {
-            display: inline-flex;
-            align-items: center;
-            gap: 10px;
-            min-width: 132px;
-            justify-content: center;
-            padding: 10px 12px;
-            border: 1px solid rgba(247, 242, 234, 0.28);
-            border-radius: 999px;
-            color: #f7f2ea;
-            font-family: var(--mono);
-            font-size: 0.78rem;
-            background: rgba(255, 255, 255, 0.06);
-        }
-
-        .dot {
-            width: 9px;
-            height: 9px;
-            border-radius: 50%;
-            background: var(--steel);
-        }
-
-        .connected .dot { background: var(--green); box-shadow: 0 0 0 4px rgba(31, 157, 99, 0.16); }
-        .connecting .dot { background: var(--amber); }
-        .offline .dot { background: var(--red); }
-
-        .grid {
-            display: grid;
-            grid-template-columns: 1.2fr 0.8fr;
-            gap: 14px;
-        }
-
-        .panel {
-            background: var(--panel);
-            border: 1px solid rgba(255, 255, 255, 0.18);
-            border-radius: var(--radius);
-            padding: 18px;
-            box-shadow: 0 16px 48px rgba(0, 0, 0, 0.28);
-        }
-
-        .panel.blue { background: var(--panel-2); }
-
-        .panel-title {
-            display: flex;
-            justify-content: space-between;
-            gap: 12px;
-            align-items: center;
-            margin-bottom: 18px;
             color: var(--muted);
             font-family: var(--mono);
-            font-size: 0.76rem;
-            text-transform: uppercase;
+            font-size: 0.8rem;
         }
 
-        .movement {
+        .topbar-meta {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 10px;
+            align-items: center;
+        }
+
+        .chip {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 10px 14px;
+            border-radius: 999px;
+            border: 1px solid var(--line-strong);
+            background: rgba(255, 255, 255, 0.04);
+            font-family: var(--mono);
+            font-size: 0.76rem;
+            color: var(--muted);
+        }
+
+        .chip strong { color: var(--text); font-weight: 600; }
+
+        .chip.live { border-color: rgba(61, 214, 140, 0.35); background: rgba(61, 214, 140, 0.08); }
+        .chip.warn { border-color: rgba(240, 165, 0, 0.35); background: rgba(240, 165, 0, 0.08); }
+        .chip.off  { border-color: rgba(255, 92, 106, 0.35); background: rgba(255, 92, 106, 0.08); }
+
+        .pulse {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: var(--dim);
+            flex-shrink: 0;
+        }
+
+        .chip.live .pulse { background: var(--center); box-shadow: 0 0 0 4px rgba(61, 214, 140, 0.2); }
+        .chip.warn .pulse { background: var(--left); animation: blink 1.2s ease infinite; }
+        .chip.off .pulse  { background: var(--search); }
+
+        @keyframes blink {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0.35; }
+        }
+
+        /* Phase pipeline */
+        .pipeline {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 12px;
+            margin-bottom: 20px;
+        }
+
+        .step {
+            position: relative;
+            padding: 16px 18px;
+            border-radius: var(--radius);
+            border: 1px solid var(--line);
+            background: var(--bg2);
+            transition: border-color 200ms, background 200ms, transform 200ms;
+        }
+
+        .step::after {
+            content: "›";
+            position: absolute;
+            right: -18px;
+            top: 50%;
+            transform: translateY(-50%);
+            color: var(--dim);
+            font-size: 1.2rem;
+            z-index: 1;
+        }
+
+        .step:last-child::after { display: none; }
+
+        .step.active {
+            border-color: rgba(61, 214, 198, 0.45);
+            background: linear-gradient(135deg, rgba(61, 214, 198, 0.12), rgba(77, 141, 255, 0.06));
+            transform: translateY(-1px);
+        }
+
+        .step.done {
+            border-color: rgba(61, 214, 140, 0.25);
+            opacity: 0.85;
+        }
+
+        .step-label {
+            font-family: var(--mono);
+            font-size: 0.68rem;
+            letter-spacing: 0.1em;
+            text-transform: uppercase;
+            color: var(--dim);
+            margin-bottom: 6px;
+        }
+
+        .step.active .step-label { color: var(--accent); }
+        .step.done .step-label { color: var(--center); }
+
+        .step-title {
+            font-weight: 600;
+            font-size: 1rem;
+        }
+
+        .step-desc {
+            margin-top: 4px;
+            font-size: 0.82rem;
+            color: var(--muted);
+        }
+
+        /* Layout */
+        .layout {
+            display: grid;
+            grid-template-columns: 1.35fr 0.85fr;
+            gap: 16px;
+        }
+
+        .card {
+            background: var(--bg2);
+            border: 1px solid var(--line);
+            border-radius: var(--radius);
+            padding: 20px;
+            box-shadow: var(--shadow);
+        }
+
+        .card-head {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+            margin-bottom: 18px;
+        }
+
+        .card-title {
+            font-family: var(--mono);
+            font-size: 0.72rem;
+            letter-spacing: 0.12em;
+            text-transform: uppercase;
+            color: var(--muted);
+        }
+
+        .card-badge {
+            font-family: var(--mono);
+            font-size: 0.7rem;
+            padding: 5px 10px;
+            border-radius: 999px;
+            border: 1px solid var(--line);
+            color: var(--muted);
+        }
+
+        /* Movement hero */
+        .command-hero {
             display: grid;
             grid-template-columns: 1fr auto;
-            gap: 18px;
+            gap: 16px;
             align-items: end;
+            margin-bottom: 22px;
         }
 
-        .movement-value {
+        .command-display {
             font-family: var(--mono);
-            font-size: clamp(3rem, 14vw, 8.6rem);
-            line-height: 0.85;
+            font-size: clamp(2.8rem, 10vw, 5.5rem);
             font-weight: 600;
-            letter-spacing: 0;
+            line-height: 0.9;
+            letter-spacing: -0.04em;
         }
 
-        .movement-value.LEFT { color: var(--amber); }
-        .movement-value.RIGHT { color: var(--blue); }
-        .movement-value.CENTER { color: var(--green); }
-        .movement-value.SEARCH { color: var(--red); }
-        .movement-value.IDLE { color: var(--steel); }
+        .command-display.LEFT   { color: var(--left); }
+        .command-display.RIGHT  { color: var(--right); }
+        .command-display.CENTER { color: var(--center); }
+        .command-display.SEARCH { color: var(--search); }
+        .command-display.IDLE   { color: var(--idle); }
 
-        .servo-track {
+        .command-sub {
+            margin-top: 10px;
+            color: var(--muted);
+            font-size: 0.9rem;
+        }
+
+        .stat-box {
+            min-width: 110px;
+            padding: 14px 16px;
+            border-radius: var(--radius-sm);
+            border: 1px solid var(--line);
+            background: var(--bg3);
+        }
+
+        .stat-box span {
+            display: block;
+            font-family: var(--mono);
+            font-size: 0.65rem;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            color: var(--dim);
+            margin-bottom: 8px;
+        }
+
+        .stat-box strong {
+            font-family: var(--mono);
+            font-size: 1.35rem;
+            font-weight: 600;
+        }
+
+        /* Servo panorama */
+        .panorama {
             position: relative;
-            height: 16px;
-            margin-top: 26px;
-            border-radius: 999px;
-            background: rgba(21, 23, 26, 0.16);
+            height: 56px;
+            margin-bottom: 22px;
+            border-radius: var(--radius-sm);
+            background: linear-gradient(90deg,
+                rgba(240, 165, 0, 0.08) 0%,
+                rgba(61, 214, 140, 0.06) 50%,
+                rgba(77, 141, 255, 0.08) 100%);
+            border: 1px solid var(--line);
             overflow: hidden;
         }
 
-        .servo-track::before {
+        .panorama::before {
             content: "";
             position: absolute;
-            inset: 0 50%;
-            border-left: 2px solid rgba(21, 23, 26, 0.3);
+            left: 50%;
+            top: 0;
+            bottom: 0;
+            width: 2px;
+            background: rgba(255, 255, 255, 0.18);
+            transform: translateX(-50%);
         }
 
-        .servo-knob {
+        .panorama-labels {
+            position: absolute;
+            inset: 6px 12px auto;
+            display: flex;
+            justify-content: space-between;
+            font-family: var(--mono);
+            font-size: 0.62rem;
+            color: var(--dim);
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            pointer-events: none;
+        }
+
+        .pan-knob {
             position: absolute;
             top: 50%;
             left: 50%;
-            width: 34px;
-            height: 34px;
+            width: 38px;
+            height: 38px;
             border-radius: 50%;
-            background: var(--steel);
-            border: 4px solid var(--panel);
+            border: 3px solid var(--bg2);
+            background: var(--idle);
             transform: translate(-50%, -50%);
-            transition: left 180ms ease, background 180ms ease;
+            transition: left 220ms ease, background 220ms ease, box-shadow 220ms ease;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
         }
 
-        .servo-knob.LEFT { left: 16%; background: var(--amber); }
-        .servo-knob.RIGHT { left: 84%; background: var(--blue); }
-        .servo-knob.CENTER { left: 50%; background: var(--green); }
-        .servo-knob.SEARCH { left: 50%; background: var(--red); animation: scan 1.1s ease-in-out infinite; }
-        .servo-knob.IDLE { left: 50%; background: var(--steel); }
+        .pan-knob.LEFT   { left: 14%; background: var(--left); }
+        .pan-knob.RIGHT  { left: 86%; background: var(--right); }
+        .pan-knob.CENTER { left: 50%; background: var(--center); box-shadow: 0 0 0 6px rgba(61, 214, 140, 0.15); }
+        .pan-knob.SEARCH { left: 50%; background: var(--search); animation: sweep 1.4s ease-in-out infinite; }
+        .pan-knob.IDLE   { left: 50%; background: var(--idle); }
 
-        @keyframes scan {
-            0%, 100% { left: 18%; }
-            50% { left: 82%; }
+        @keyframes sweep {
+            0%, 100% { left: 12%; }
+            50% { left: 88%; }
         }
 
+        /* Alignment meter */
+        .align-block { margin-bottom: 18px; }
+
+        .align-head {
+            display: flex;
+            justify-content: space-between;
+            margin-bottom: 8px;
+            font-family: var(--mono);
+            font-size: 0.72rem;
+            color: var(--muted);
+        }
+
+        .align-track {
+            position: relative;
+            height: 10px;
+            border-radius: 999px;
+            background: var(--bg3);
+            border: 1px solid var(--line);
+            overflow: hidden;
+        }
+
+        .align-center {
+            position: absolute;
+            left: 50%;
+            top: 0;
+            bottom: 0;
+            width: 2px;
+            background: rgba(61, 214, 198, 0.5);
+            transform: translateX(-50%);
+        }
+
+        .align-fill {
+            position: absolute;
+            top: 0;
+            bottom: 0;
+            left: 50%;
+            background: linear-gradient(90deg, var(--left), var(--accent), var(--right));
+            opacity: 0.75;
+            transform-origin: center;
+            transition: width 180ms ease, margin-left 180ms ease;
+        }
+
+        .align-marker {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            width: 14px;
+            height: 14px;
+            border-radius: 50%;
+            background: var(--text);
+            border: 2px solid var(--bg2);
+            transform: translate(-50%, -50%);
+            transition: left 180ms ease;
+            box-shadow: 0 2px 8px rgba(0,0,0,0.4);
+        }
+
+        /* Metrics */
         .metrics {
             display: grid;
             grid-template-columns: repeat(4, 1fr);
             gap: 10px;
-            margin-top: 18px;
         }
 
         .metric {
-            min-height: 86px;
+            padding: 14px;
+            border-radius: var(--radius-sm);
             border: 1px solid var(--line);
-            border-radius: var(--radius);
-            padding: 12px;
-            background: rgba(255, 255, 255, 0.42);
+            background: var(--bg3);
         }
 
-        .metric span {
+        .metric label {
             display: block;
-            color: var(--muted);
             font-family: var(--mono);
-            font-size: 0.7rem;
+            font-size: 0.65rem;
             text-transform: uppercase;
-            margin-bottom: 10px;
+            letter-spacing: 0.08em;
+            color: var(--dim);
+            margin-bottom: 8px;
         }
 
-        .metric strong {
+        .metric output {
             display: block;
             font-family: var(--mono);
-            font-size: 1.15rem;
-            overflow-wrap: anywhere;
+            font-size: 1.1rem;
+            font-weight: 600;
+            color: var(--text);
         }
 
-        .lock-state {
-            font-size: clamp(2rem, 8vw, 4.4rem);
-            line-height: 0.95;
+        /* Lock panel */
+        .lock-hero {
+            padding: 22px;
+            border-radius: var(--radius-sm);
+            border: 1px solid var(--line);
+            background: linear-gradient(160deg, rgba(196, 160, 255, 0.08), rgba(61, 214, 198, 0.04));
+            margin-bottom: 16px;
+        }
+
+        .lock-hero.unlocked {
+            background: var(--bg3);
+        }
+
+        .lock-status {
+            font-size: clamp(1.6rem, 5vw, 2.2rem);
             font-weight: 700;
-            margin: 10px 0 14px;
+            letter-spacing: -0.02em;
+            margin-bottom: 6px;
         }
 
-        .target-name {
-            min-height: 38px;
-            color: var(--muted);
+        .lock-status.locked { color: var(--locked); }
+
+        .lock-target {
             font-family: var(--mono);
-            overflow-wrap: anywhere;
-        }
-
-        .controls {
-            display: grid;
-            gap: 10px;
-            margin-top: 16px;
-        }
-
-        label {
-            display: grid;
-            gap: 6px;
+            font-size: 0.88rem;
             color: var(--muted);
-            font-family: var(--mono);
-            font-size: 0.7rem;
-            text-transform: uppercase;
+            word-break: break-word;
         }
 
-        input {
-            width: 100%;
-            min-height: 40px;
+        .badges {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin-top: 14px;
+        }
+
+        .badge {
+            font-family: var(--mono);
+            font-size: 0.68rem;
+            padding: 6px 10px;
+            border-radius: 999px;
             border: 1px solid var(--line);
-            border-radius: var(--radius);
-            padding: 9px 10px;
-            background: rgba(255,255,255,0.58);
-            color: var(--ink);
-            font-family: var(--mono);
-            font-size: 0.82rem;
+            color: var(--muted);
         }
 
-        button {
-            min-height: 42px;
-            border: 0;
-            border-radius: var(--radius);
-            background: var(--ink);
-            color: #fffaf1;
+        .badge.on {
+            color: var(--center);
+            border-color: rgba(61, 214, 140, 0.35);
+            background: rgba(61, 214, 140, 0.08);
+        }
+
+        .badge.phase-locating { color: var(--search); border-color: rgba(255,92,106,0.35); background: rgba(255,92,106,0.08); }
+        .badge.phase-centering { color: var(--accent); border-color: rgba(61,214,198,0.35); background: rgba(61,214,198,0.08); }
+        .badge.phase-tracking { color: var(--center); border-color: rgba(61,214,140,0.35); background: rgba(61,214,140,0.08); }
+
+        /* Settings */
+        details.settings {
+            border: 1px solid var(--line);
+            border-radius: var(--radius-sm);
+            background: var(--bg3);
+            overflow: hidden;
+        }
+
+        details.settings summary {
+            list-style: none;
+            cursor: pointer;
+            padding: 14px 16px;
             font-family: var(--mono);
+            font-size: 0.75rem;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            color: var(--muted);
+            user-select: none;
+        }
+
+        details.settings summary::-webkit-details-marker { display: none; }
+
+        details.settings[open] summary {
+            border-bottom: 1px solid var(--line);
+            color: var(--text);
+        }
+
+        .settings-body {
+            padding: 14px 16px 16px;
+            display: grid;
+            gap: 12px;
+        }
+
+        .field label {
+            display: block;
+            font-family: var(--mono);
+            font-size: 0.65rem;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            color: var(--dim);
+            margin-bottom: 6px;
+        }
+
+        .field input {
+            width: 100%;
+            padding: 10px 12px;
+            border-radius: 8px;
+            border: 1px solid var(--line-strong);
+            background: var(--bg2);
+            color: var(--text);
+            font-family: var(--mono);
+            font-size: 0.8rem;
+        }
+
+        .field input:focus {
+            outline: none;
+            border-color: rgba(61, 214, 198, 0.5);
+            box-shadow: 0 0 0 3px rgba(61, 214, 198, 0.12);
+        }
+
+        .btn {
+            width: 100%;
+            padding: 12px 16px;
+            border: 0;
+            border-radius: 8px;
+            background: linear-gradient(135deg, var(--accent), #2a9fd4);
+            color: #041018;
+            font-family: var(--mono);
+            font-size: 0.8rem;
             font-weight: 600;
             cursor: pointer;
+            transition: filter 150ms, transform 150ms;
         }
 
-        button:hover { filter: brightness(1.12); }
+        .btn:hover { filter: brightness(1.08); transform: translateY(-1px); }
+
+        /* Event log */
+        .log-section { margin-top: 16px; }
 
         .log {
             list-style: none;
@@ -275,143 +576,233 @@
             padding: 0;
             display: grid;
             gap: 8px;
-            max-height: 360px;
+            max-height: 340px;
             overflow: auto;
         }
 
+        .log::-webkit-scrollbar { width: 6px; }
+        .log::-webkit-scrollbar-thumb { background: var(--bg3); border-radius: 99px; }
+
         .log li {
             display: grid;
-            grid-template-columns: 76px 1fr;
+            grid-template-columns: 72px 72px 1fr;
             gap: 10px;
-            padding: 10px;
+            align-items: start;
+            padding: 10px 12px;
+            border-radius: var(--radius-sm);
             border: 1px solid var(--line);
-            border-radius: var(--radius);
-            background: rgba(255,255,255,0.38);
+            background: var(--bg3);
             font-family: var(--mono);
-            font-size: 0.78rem;
+            font-size: 0.74rem;
         }
 
-        .time { color: var(--muted); }
+        .log-time { color: var(--dim); }
+        .log-tag {
+            padding: 3px 6px;
+            border-radius: 6px;
+            font-size: 0.62rem;
+            text-transform: uppercase;
+            letter-spacing: 0.06em;
+            text-align: center;
+            align-self: center;
+        }
 
-        @media (max-width: 860px) {
-            header,
-            .grid,
-            .movement {
-                grid-template-columns: 1fr;
-            }
+        .log-tag.movement { background: rgba(77,141,255,0.15); color: var(--right); }
+        .log-tag.status   { background: rgba(61,214,198,0.12); color: var(--accent); }
+        .log-tag.system   { background: rgba(255,255,255,0.06); color: var(--muted); }
+        .log-tag.error    { background: rgba(255,92,106,0.15); color: var(--search); }
 
+        .log-body { color: var(--muted); word-break: break-word; }
+
+        @media (max-width: 960px) {
+            .layout { grid-template-columns: 1fr; }
+            .pipeline { grid-template-columns: 1fr; }
+            .step::after { display: none; }
             .metrics { grid-template-columns: repeat(2, 1fr); }
         }
 
         @media (max-width: 520px) {
-            .shell { width: min(100% - 20px, 1180px); padding-top: 16px; }
-            .panel { padding: 14px; }
+            .app { width: calc(100% - 20px); padding-top: 16px; }
+            .command-hero { grid-template-columns: 1fr; }
             .metrics { grid-template-columns: 1fr; }
+            .log li { grid-template-columns: 64px 1fr; }
+            .log-tag { display: none; }
         }
     </style>
 </head>
 <body>
-    <main class="shell">
-        <header>
+    <div class="app">
+        <header class="topbar">
             <div>
-                <h1>Vision Control</h1>
-                <div class="subtitle">MQTT live feed - vision/teamalpha</div>
+                <div class="brand-kicker">FaceLock · MQTT Control</div>
+                <h1>Command Dashboard</h1>
+                <div class="brand-sub">bankai/sambonzakura · live servo &amp; face-lock telemetry</div>
             </div>
-            <div id="connectionPill" class="pill connecting">
-                <span class="dot"></span>
-                <span id="connectionText">Connecting</span>
+            <div class="topbar-meta">
+                <div id="connectionPill" class="chip warn">
+                    <span class="pulse"></span>
+                    <span id="connectionText">Connecting</span>
+                </div>
+                <div class="chip">
+                    Updated <strong id="lastSeen">—</strong>
+                </div>
+                <div class="chip">
+                    Msgs <strong id="messageCount">0</strong>
+                </div>
             </div>
         </header>
 
-        <section class="grid">
-            <div class="panel">
-                <div class="panel-title">
-                    <span>Servo command</span>
-                    <span id="lastSeen">No messages</span>
+        <div class="pipeline" aria-label="Lock phase pipeline">
+            <div id="stepLocating" class="step">
+                <div class="step-label">Step 1</div>
+                <div class="step-title">Locating</div>
+                <div class="step-desc">Search for locked speaker</div>
+            </div>
+            <div id="stepCentering" class="step">
+                <div class="step-label">Step 2</div>
+                <div class="step-title">Centering</div>
+                <div class="step-desc">Align face on screen midline</div>
+            </div>
+            <div id="stepTracking" class="step">
+                <div class="step-label">Step 3</div>
+                <div class="step-title">Tracking</div>
+                <div class="step-desc">Hold centered &amp; follow</div>
+            </div>
+        </div>
+
+        <div class="layout">
+            <section class="card">
+                <div class="card-head">
+                    <span class="card-title">Servo &amp; movement</span>
+                    <span id="providerValue" class="card-badge">provider —</span>
                 </div>
-                <div class="movement">
-                    <div id="movementValue" class="movement-value IDLE">IDLE</div>
-                    <div class="metric">
-                        <span>Messages</span>
-                        <strong id="messageCount">0</strong>
+
+                <div class="command-hero">
+                    <div>
+                        <div id="movementValue" class="command-display IDLE">IDLE</div>
+                        <div id="movementSub" class="command-sub">Waiting for tracking session…</div>
+                    </div>
+                    <div class="stat-box">
+                        <span>Error X</span>
+                        <strong id="errorValue">0</strong>
                     </div>
                 </div>
-                <div class="servo-track" aria-hidden="true">
-                    <div id="servoKnob" class="servo-knob IDLE"></div>
+
+                <div class="panorama" aria-hidden="true">
+                    <div class="panorama-labels">
+                        <span>Left</span>
+                        <span>Center</span>
+                        <span>Right</span>
+                    </div>
+                    <div id="servoKnob" class="pan-knob IDLE"></div>
+                </div>
+
+                <div class="align-block">
+                    <div class="align-head">
+                        <span>Horizontal alignment</span>
+                        <span id="alignLabel">0 px offset</span>
+                    </div>
+                    <div class="align-track">
+                        <div class="align-center"></div>
+                        <div id="alignFill" class="align-fill" style="width:0"></div>
+                        <div id="alignMarker" class="align-marker"></div>
+                    </div>
                 </div>
 
                 <div class="metrics">
                     <div class="metric">
-                        <span>Faces</span>
-                        <strong id="facesValue">0</strong>
+                        <label>Faces</label>
+                        <output id="facesValue">0</output>
                     </div>
                     <div class="metric">
-                        <span>Error X</span>
-                        <strong id="errorValue">0 px</strong>
+                        <label>FPS</label>
+                        <output id="fpsValue">—</output>
                     </div>
                     <div class="metric">
-                        <span>FPS</span>
-                        <strong id="fpsValue">-</strong>
+                        <label>Threshold</label>
+                        <output id="thresholdValue">—</output>
                     </div>
                     <div class="metric">
-                        <span>Threshold</span>
-                        <strong id="thresholdValue">-</strong>
+                        <label>Face</label>
+                        <output id="faceFoundValue">—</output>
                     </div>
                 </div>
-            </div>
+            </section>
 
-            <aside class="panel blue">
-                <div class="panel-title">
-                    <span>Face lock</span>
-                    <span id="providerValue">-</span>
+            <aside class="card">
+                <div class="card-head">
+                    <span class="card-title">Face lock</span>
+                    <span id="topicValue" class="card-badge">status topic</span>
                 </div>
-                <div id="lockState" class="lock-state">Unlocked</div>
-                <div id="targetName" class="target-name">Target: none</div>
 
-                <div class="controls">
-                    <label>
-                        MQTT WebSocket URL
-                        <input id="wsUrlInput" type="text" value="ws://157.173.101.159:9001">
-                    </label>
-                    <label>
-                        Movement topic
-                        <input id="movementTopicInput" type="text" value="vision/teamalpha/movement">
-                    </label>
-                    <label>
-                        Status topic
-                        <input id="statusTopicInput" type="text" value="vision/teamalpha/status">
-                    </label>
-                    <button id="connectButton" type="button">Reconnect</button>
+                <div id="lockHero" class="lock-hero unlocked">
+                    <div id="lockState" class="lock-status">Unlocked</div>
+                    <div id="targetName" class="lock-target">No target selected</div>
+                    <div class="badges">
+                        <span id="phaseBadge" class="badge">Phase —</span>
+                        <span id="foundBadge" class="badge">Face —</span>
+                    </div>
                 </div>
+
+                <details class="settings">
+                    <summary>Connection settings</summary>
+                    <div class="settings-body">
+                        <div class="field">
+                            <label for="wsUrlInput">WebSocket URL</label>
+                            <input id="wsUrlInput" type="text" value="ws://127.0.0.1:9001">
+                        </div>
+                        <div class="field">
+                            <label for="movementTopicInput">Movement topic</label>
+                            <input id="movementTopicInput" type="text" value="bankai/sambonzakura/movement">
+                        </div>
+                        <div class="field">
+                            <label for="statusTopicInput">Status topic</label>
+                            <input id="statusTopicInput" type="text" value="bankai/sambonzakura/status">
+                        </div>
+                        <button id="connectButton" class="btn" type="button">Reconnect</button>
+                    </div>
+                </details>
             </aside>
 
-            <div class="panel blue">
-                <div class="panel-title">
-                    <span>Event stream</span>
-                    <span id="topicValue">vision/teamalpha/status</span>
+            <section class="card log-section" style="grid-column: 1 / -1;">
+                <div class="card-head">
+                    <span class="card-title">Live event stream</span>
+                    <span class="card-badge">MQTT</span>
                 </div>
                 <ul id="eventLog" class="log" role="log"></ul>
-            </div>
-        </section>
-    </main>
+            </section>
+        </div>
+    </div>
 
     <script>
-        const MAX_LOG_ITEMS = 80;
+        const MAX_LOG_ITEMS = 100;
+        const ALIGN_RANGE_PX = 120;
 
         const els = {
             pill: document.getElementById("connectionPill"),
             connectionText: document.getElementById("connectionText"),
             lastSeen: document.getElementById("lastSeen"),
             movementValue: document.getElementById("movementValue"),
+            movementSub: document.getElementById("movementSub"),
             servoKnob: document.getElementById("servoKnob"),
             messageCount: document.getElementById("messageCount"),
             facesValue: document.getElementById("facesValue"),
             errorValue: document.getElementById("errorValue"),
             fpsValue: document.getElementById("fpsValue"),
             thresholdValue: document.getElementById("thresholdValue"),
+            faceFoundValue: document.getElementById("faceFoundValue"),
             providerValue: document.getElementById("providerValue"),
+            lockHero: document.getElementById("lockHero"),
             lockState: document.getElementById("lockState"),
             targetName: document.getElementById("targetName"),
+            phaseBadge: document.getElementById("phaseBadge"),
+            foundBadge: document.getElementById("foundBadge"),
+            stepLocating: document.getElementById("stepLocating"),
+            stepCentering: document.getElementById("stepCentering"),
+            stepTracking: document.getElementById("stepTracking"),
+            alignFill: document.getElementById("alignFill"),
+            alignMarker: document.getElementById("alignMarker"),
+            alignLabel: document.getElementById("alignLabel"),
             wsUrlInput: document.getElementById("wsUrlInput"),
             movementTopicInput: document.getElementById("movementTopicInput"),
             statusTopicInput: document.getElementById("statusTopicInput"),
@@ -424,16 +815,114 @@
         let messageCount = 0;
         let movementTopic = els.movementTopicInput.value;
         let statusTopic = els.statusTopicInput.value;
+        let lastStatus = {};
+
+        const MOVEMENT_HINTS = {
+            IDLE: "Motor idle",
+            LEFT: "Panning left to follow face",
+            RIGHT: "Panning right to follow face",
+            CENTER: "Holding center position",
+            SEARCH: "Sweep search active",
+        };
+
+        const PHASE_ORDER = ["LOCATING", "CENTERING", "TRACKING"];
 
         function setConnectionState(state, text) {
-            els.pill.className = "pill " + state;
+            els.pill.className = "chip " + state;
             els.connectionText.textContent = text;
+        }
+
+        function setMovement(command) {
+            const clean = String(command || "IDLE").toUpperCase();
+            const known = ["LEFT", "RIGHT", "CENTER", "SEARCH", "IDLE"].includes(clean) ? clean : "IDLE";
+            els.movementValue.textContent = known;
+            els.movementValue.className = "command-display " + known;
+            els.servoKnob.className = "pan-knob " + known;
+            els.movementSub.textContent = MOVEMENT_HINTS[known] || "Unknown command";
+        }
+
+        function setAlignment(errorX) {
+            const err = Number(errorX) || 0;
+            const clamped = Math.max(-ALIGN_RANGE_PX, Math.min(ALIGN_RANGE_PX, err));
+            const pct = 50 + (clamped / ALIGN_RANGE_PX) * 50;
+            els.alignMarker.style.left = pct + "%";
+            const fillW = Math.abs(clamped) / ALIGN_RANGE_PX * 50;
+            els.alignFill.style.width = fillW + "%";
+            els.alignFill.style.marginLeft = clamped < 0 ? (50 - fillW) + "%" : "50%";
+            const label = (err >= 0 ? "+" : "") + err.toFixed(1) + " px";
+            els.errorValue.textContent = label;
+            els.alignLabel.textContent = label + (Math.abs(err) < 5 ? " · centered" : err < 0 ? " · left of mid" : " · right of mid");
+        }
+
+        function setPhasePipeline(phase, locked) {
+            const steps = {
+                LOCATING: els.stepLocating,
+                CENTERING: els.stepCentering,
+                TRACKING: els.stepTracking,
+            };
+            const idx = PHASE_ORDER.indexOf(phase);
+
+            Object.entries(steps).forEach(([name, el]) => {
+                el.classList.remove("active", "done");
+                const stepIdx = PHASE_ORDER.indexOf(name);
+                if (!locked) return;
+                if (phase === name) el.classList.add("active");
+                else if (idx > stepIdx) el.classList.add("done");
+            });
+
+            els.phaseBadge.className = "badge";
+            if (!locked || !phase) {
+                els.phaseBadge.textContent = "Phase —";
+                return;
+            }
+            els.phaseBadge.textContent = phase.charAt(0) + phase.slice(1).toLowerCase();
+            els.phaseBadge.classList.add(
+                phase === "LOCATING" ? "phase-locating" :
+                phase === "CENTERING" ? "phase-centering" : "phase-tracking"
+            );
+        }
+
+        function updateStatus(status) {
+            lastStatus = status;
+            if (status.movement) setMovement(String(status.movement));
+
+            els.facesValue.textContent = String(status.faces ?? 0);
+            setAlignment(status.error_x ?? 0);
+            els.fpsValue.textContent = status.fps == null ? "—" : formatNumber(status.fps, 1);
+            els.thresholdValue.textContent = status.threshold == null ? "—" : formatNumber(status.threshold, 3);
+            els.providerValue.textContent = status.provider || "—";
+
+            const locked = Boolean(status.locked);
+            const phase = status.phase || (status.centering ? "CENTERING" : status.searching ? "LOCATING" : locked ? "TRACKING" : "");
+            const found = Boolean(status.locked_face_found);
+
+            els.lockHero.className = "lock-hero" + (locked ? "" : " unlocked");
+            els.lockState.className = "lock-status" + (locked ? " locked" : "");
+
+            if (!locked) {
+                els.lockState.textContent = "Unlocked";
+                els.targetName.textContent = "No target selected";
+            } else {
+                const phaseTitles = {
+                    LOCATING: "Locating speaker",
+                    CENTERING: "Centering speaker",
+                    TRACKING: "Tracking speaker",
+                };
+                els.lockState.textContent = phaseTitles[phase] || "Locked";
+                els.targetName.textContent = status.target ? "Target: " + status.target : "Target: unknown";
+            }
+
+            els.faceFoundValue.textContent = locked ? (found ? "Visible" : "Lost") : "—";
+            els.foundBadge.textContent = locked ? (found ? "Face visible" : "Face lost") : "Face —";
+            els.foundBadge.className = "badge" + (found ? " on" : "");
+
+            setPhasePipeline(phase, locked);
         }
 
         function connect() {
             if (!window.mqtt) {
-                setConnectionState("offline", "MQTT.js missing");
-                addLog("system", "MQTT.js could not load");
+                setConnectionState("off", "MQTT.js missing");
+                addLog("error", "MQTT.js could not load");
                 return;
             }
 
@@ -445,13 +934,13 @@
             const wsUrl = els.wsUrlInput.value.trim();
             movementTopic = els.movementTopicInput.value.trim();
             statusTopic = els.statusTopicInput.value.trim();
-            els.topicValue.textContent = statusTopic;
+            els.topicValue.textContent = statusTopic.split("/").pop() || statusTopic;
 
-            setConnectionState("connecting", "Connecting");
-            addLog("system", "connecting " + wsUrl);
+            setConnectionState("warn", "Connecting");
+            addLog("system", "Connecting to " + wsUrl);
 
             client = mqtt.connect(wsUrl, {
-                clientId: "vision-dashboard-" + Math.random().toString(16).slice(2),
+                clientId: "facelock-dash-" + Math.random().toString(16).slice(2),
                 clean: true,
                 keepalive: 30,
                 reconnectPeriod: 3000,
@@ -459,15 +948,14 @@
             });
 
             client.on("connect", () => {
-                setConnectionState("connected", "Live");
+                setConnectionState("live", "Live");
                 client.subscribe([movementTopic, statusTopic], { qos: 0 }, (err) => {
-                    if (err) addLog("system", "subscribe failed");
-                    else addLog("system", "subscribed");
+                    addLog("system", err ? "Subscribe failed" : "Subscribed to topics");
                 });
             });
 
-            client.on("reconnect", () => setConnectionState("connecting", "Reconnecting"));
-            client.on("close", () => setConnectionState("offline", "Offline"));
+            client.on("reconnect", () => setConnectionState("warn", "Reconnecting"));
+            client.on("close", () => setConnectionState("off", "Offline"));
             client.on("error", (err) => addLog("error", err.message || "MQTT error"));
             client.on("message", handleMqttMessage);
         }
@@ -488,45 +976,28 @@
                 try {
                     const status = JSON.parse(payload);
                     updateStatus(status);
-                } catch (err) {
-                    addLog("status", "invalid JSON");
+                    const phase = status.phase || "—";
+                    const tgt = status.locked ? (status.target || "locked") : "idle";
+                    const vis = status.locked_face_found ? "visible" : status.searching ? "searching" : "hidden";
+                    addLog("status", phase + " · " + (status.movement || "?") + " · " + tgt + " · " + vis);
+                } catch {
+                    addLog("status", "Invalid JSON payload");
                 }
             }
         }
 
-        function updateStatus(status) {
-            if (status.movement) setMovement(String(status.movement));
-
-            els.facesValue.textContent = String(status.faces ?? 0);
-            els.errorValue.textContent = formatNumber(status.error_x, 1) + " px";
-            els.fpsValue.textContent = status.fps == null ? "-" : formatNumber(status.fps, 1);
-            els.thresholdValue.textContent = status.threshold == null ? "-" : formatNumber(status.threshold, 3);
-            els.providerValue.textContent = status.provider || "-";
-
-            const locked = Boolean(status.locked);
-            els.lockState.textContent = locked ? "Locked" : "Unlocked";
-            els.targetName.textContent = "Target: " + (status.target || "none");
-
-            const found = status.locked_face_found ? "found" : "not found";
-            addLog("status", `${status.movement || "UNKNOWN"} / ${locked ? status.target || "locked" : "unlocked"} / ${found}`);
-        }
-
-        function setMovement(command) {
-            const clean = String(command || "IDLE").toUpperCase();
-            const known = ["LEFT", "RIGHT", "CENTER", "SEARCH", "IDLE"].includes(clean) ? clean : "IDLE";
-            els.movementValue.textContent = known;
-            els.movementValue.className = "movement-value " + known;
-            els.servoKnob.className = "servo-knob " + known;
-        }
-
         function addLog(kind, text) {
             const item = document.createElement("li");
-            const stamp = document.createElement("span");
+            const time = document.createElement("span");
+            const tag = document.createElement("span");
             const body = document.createElement("span");
-            stamp.className = "time";
-            stamp.textContent = new Date().toLocaleTimeString();
-            body.textContent = `${kind}: ${text}`;
-            item.append(stamp, body);
+            time.className = "log-time";
+            tag.className = "log-tag " + (kind === "movement" || kind === "status" || kind === "error" ? kind : "system");
+            body.className = "log-body";
+            time.textContent = new Date().toLocaleTimeString();
+            tag.textContent = kind;
+            body.textContent = text;
+            item.append(time, tag, body);
             els.eventLog.prepend(item);
             while (els.eventLog.children.length > MAX_LOG_ITEMS) {
                 els.eventLog.removeChild(els.eventLog.lastChild);
@@ -535,11 +1006,11 @@
 
         function formatNumber(value, digits) {
             const num = Number(value);
-            if (!Number.isFinite(num)) return "0";
-            return num.toFixed(digits);
+            return Number.isFinite(num) ? num.toFixed(digits) : "0";
         }
 
         els.connectButton.addEventListener("click", connect);
+        setAlignment(0);
         connect();
     </script>
 </body>

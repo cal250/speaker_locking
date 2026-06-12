@@ -35,6 +35,42 @@ def get_available_providers() -> List[str]:
     return ordered
 
 
+def select_providers_from_arg(provider: str = "auto") -> List[str]:
+    """Non-interactive provider selection for scripts and performance mode."""
+    choice = str(provider or "auto").strip().lower()
+    available = get_available_providers()
+    if not available:
+        return ["CPUExecutionProvider"]
+
+    if choice in ("auto", ""):
+        selected = [available[0]]
+        if "CPUExecutionProvider" not in selected and "CPUExecutionProvider" in available:
+            selected.append("CPUExecutionProvider")
+        return selected
+
+    if choice == "cpu":
+        return ["CPUExecutionProvider"]
+
+    alias = {
+        "cuda": "CUDAExecutionProvider",
+        "dml": "DmlExecutionProvider",
+        "directml": "DmlExecutionProvider",
+        "tensorrt": "TensorrtExecutionProvider",
+    }
+    resolved = alias.get(choice, choice)
+    if resolved in available:
+        selected = [resolved]
+        if "CPUExecutionProvider" not in selected and "CPUExecutionProvider" in available:
+            selected.append("CPUExecutionProvider")
+        return selected
+
+    print(f"[onnx] Provider '{provider}' unavailable; using {available[0]}")
+    selected = [available[0]]
+    if "CPUExecutionProvider" not in selected and "CPUExecutionProvider" in available:
+        selected.append("CPUExecutionProvider")
+    return selected
+
+
 def select_provider_interactive() -> List[str]:
     """
     Interactively prompt user to select execution provider.

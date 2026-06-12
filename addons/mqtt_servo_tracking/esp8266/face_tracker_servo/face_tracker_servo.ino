@@ -4,14 +4,14 @@
 #include <Servo.h>
 
 // Wi-Fi settings
-const char* WIFI_SSID = "Shin";
-const char* WIFI_PASSWORD = "password";
+const char* WIFI_SSID = "YOUR_WIFI_SSID";
+const char* WIFI_PASSWORD = "YOUR_WIFI_PASSWORD";
 
-// MQTT settings
-const char* MQTT_SERVER = "157.173.101.159";
+// MQTT settings (use PC LAN IP, not 127.0.0.1)
+const char* MQTT_SERVER = "10.12.75.124";
 const uint16_t MQTT_PORT = 1883;
-const char* MQTT_TOPIC = "vision/teamalpha/movement";
-const char* MQTT_CLIENT_ID = "teamalpha-face-servo";
+const char* MQTT_TOPIC = "bankai/sambonzakura/movement";
+const char* MQTT_CLIENT_ID = "bankai-sambonzakura-servo";
 
 // Servo configuration
 const uint8_t SERVO_PIN = 14; // D5
@@ -19,10 +19,10 @@ const int SERVO_MIN_ANGLE = 0;
 const int SERVO_MAX_ANGLE = 180;
 const int SERVO_CENTER_ANGLE = 90;
 const int TRACK_STEP = 1;
-const int SEARCH_STEP = 2;
-const unsigned long TRACK_INTERVAL_MS = 55;
-const unsigned long SEARCH_INTERVAL_MS = 70;
-const unsigned long COMMAND_TIMEOUT_MS = 800;
+const int SEARCH_STEP = 1;
+const unsigned long TRACK_INTERVAL_MS = 70;
+const unsigned long SEARCH_INTERVAL_MS = 95;
+const unsigned long COMMAND_TIMEOUT_MS = 60000;
 
 const bool REVERSE_SERVO = true;
 
@@ -39,8 +39,10 @@ PubSubClient mqttClient(wifiClient);
 Servo panServo;
 
 MovementCommand currentCommand = CMD_IDLE;
+MovementCommand lastTrackCommand = CMD_IDLE;
 int servoAngle = SERVO_CENTER_ANGLE;
 int sweepDirection = 1;
+bool searchTowardMax = true;
 unsigned long lastMoveAt = 0;
 unsigned long lastReconnectAttempt = 0;
 unsigned long lastCommandAt = 0;
@@ -56,6 +58,18 @@ void setServoAngle(int angle) {
 void applyTrackingStep(int logicalDirection) {
   int direction = REVERSE_SERVO ? -logicalDirection : logicalDirection;
   setServoAngle(servoAngle + (direction * TRACK_STEP));
+}
+
+void beginSearchSweep() {
+  // Use absolute angle targets so bounce works regardless of REVERSE_SERVO.
+  int mid = (SERVO_MIN_ANGLE + SERVO_MAX_ANGLE) / 2;
+  if (servoAngle >= SERVO_MAX_ANGLE - 1) {
+    searchTowardMax = false;
+  } else if (servoAngle <= SERVO_MIN_ANGLE + 1) {
+    searchTowardMax = true;
+  } else {
+    searchTowardMax = (servoAngle < mid);
+  }
 }
 
 MovementCommand parseCommand(String message) {
@@ -82,10 +96,20 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     message += (char)payload[i];
   }
 
-  currentCommand = parseCommand(message);
+  MovementCommand parsed = parseCommand(message);
+  if (parsed == CMD_SEARCH && currentCommand != CMD_SEARCH) {
+    beginSearchSweep();
+  }
+  currentCommand = parsed;
+  if (parsed == CMD_LEFT || parsed == CMD_RIGHT) {
+    lastTrackCommand = parsed;
+    sweepDirection = (parsed == CMD_LEFT) ? -1 : 1;
+  }
   lastCommandAt = millis();
 
-  Serial.print("[MQTT] Recieved: ");
+  Serial.print("[MQTT] Topic=");
+  Serial.print(topic);
+  Serial.print(" Received: ");
   Serial.println(message);
 }
 
@@ -120,9 +144,10 @@ void connectWiFi() {
   }
 
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("\n[WiFi] Connected");
+    Serial.print("\n[WiFi] Connected, IP=");
+    Serial.println(WiFi.localIP());
   } else {
-    Serial.println("\n[WiFi] Failed");
+    Serial.println("\n[WiFi] Failed — check WIFI_SSID / WIFI_PASSWORD in firmware");
   }
 }
 
@@ -132,10 +157,26 @@ bool connectMqtt() {
   if (millis() - lastReconnectAttempt < 5000) return false;
   lastReconnectAttempt = millis();
 
-  Serial.print("[MQTT] Connecting...");
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("[MQTT] Skipped — WiFi not connected");
+    return false;
+  }
+
+  Serial.print("[MQTT] Connecting to ");
+  Serial.print(MQTT_SERVER);
+  Serial.print(":");
+  Serial.print(MQTT_PORT);
+  Serial.print(" from ");
+  Serial.print(WiFi.localIP());
+  Serial.print(" ... ");
   if (!mqttClient.connect(MQTT_CLIENT_ID)) {
-    Serial.print(" Failed, rc=");
-    Serial.println(mqttClient.state());
+    int rc = mqttClient.state();
+    Serial.print("Failed, rc=");
+    Serial.println(rc);
+    if (rc == -2) {
+      Serial.println("[MQTT] rc=-2: TCP failed. Broker must listen on LAN (0.0.0.0:1883), not only 127.0.0.1.");
+      Serial.println("[MQTT] On PC run: scripts\\start_broker.ps1  (or setup_mosquitto.ps1 as Admin)");
+    }
     return false;
   }
 
@@ -149,30 +190,45 @@ bool connectMqtt() {
 void handleServo() {
   unsigned long now = millis();
 
-  // Auto-idle if no command received within timeout
+  // Only stop motion after a longer silence to avoid jitter between MQTT updates.
   if ((now - lastCommandAt) > COMMAND_TIMEOUT_MS) {
     currentCommand = CMD_IDLE;
   }
 
+  // CENTER = stop panning and hold current angle (do not snap to SERVO_CENTER_ANGLE).
   if (currentCommand == CMD_CENTER) {
-    setServoAngle(SERVO_CENTER_ANGLE);
-    currentCommand = CMD_IDLE; // Reset after centering
+    currentCommand = CMD_IDLE;
     return;
   }
 
   if (currentCommand == CMD_SEARCH) {
     if (now - lastMoveAt < SEARCH_INTERVAL_MS) return;
     lastMoveAt = now;
-    
-    setServoAngle(servoAngle + (sweepDirection * SEARCH_STEP));
-    if (servoAngle >= SERVO_MAX_ANGLE) sweepDirection = -1;
-    if (servoAngle <= SERVO_MIN_ANGLE) sweepDirection = 1;
+    lastCommandAt = now;
+
+    int nextAngle = servoAngle;
+    if (searchTowardMax) {
+      nextAngle += SEARCH_STEP;
+      if (nextAngle >= SERVO_MAX_ANGLE) {
+        nextAngle = SERVO_MAX_ANGLE;
+        searchTowardMax = false;
+      }
+    } else {
+      nextAngle -= SEARCH_STEP;
+      if (nextAngle <= SERVO_MIN_ANGLE) {
+        nextAngle = SERVO_MIN_ANGLE;
+        searchTowardMax = true;
+      }
+    }
+    setServoAngle(nextAngle);
     return;
   }
 
   // Tracking Logic (LEFT/RIGHT)
+  if (currentCommand != CMD_LEFT && currentCommand != CMD_RIGHT) return;
   if (now - lastMoveAt < TRACK_INTERVAL_MS) return;
   lastMoveAt = now;
+  lastCommandAt = now;
 
   if (currentCommand == CMD_LEFT) applyTrackingStep(-1);
   else if (currentCommand == CMD_RIGHT) applyTrackingStep(1);
@@ -183,7 +239,7 @@ void handleServo() {
 void setup() {
   Serial.begin(115200);
   delay(10);
-  Serial.println("\n[SYS] Team Alpha Face-Servo Initializing...");
+  Serial.println("\n[SYS] bankai/sambonzakura Face-Servo Initializing...");
 
   panServo.attach(SERVO_PIN);
   setServoAngle(SERVO_CENTER_ANGLE);

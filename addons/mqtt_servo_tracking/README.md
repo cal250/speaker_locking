@@ -13,11 +13,13 @@ The original `src/recognize.py` remains separate.
 
 ## MQTT Topics
 
-Default broker:
+Default broker (local Mosquitto on the PC):
 
 ```text
-157.173.101.159
+127.0.0.1
 ```
+
+Use the PC LAN IP (from `ipconfig`) when starting Python or flashing the ESP8266 so the board can reach the broker.
 
 Ports:
 
@@ -27,7 +29,7 @@ Ports:
 Movement topic:
 
 ```text
-vision/teamalpha/movement
+bankai/sambonzakura/movement
 ```
 
 Movement payloads:
@@ -41,7 +43,7 @@ Movement payloads:
 Dashboard status topic:
 
 ```text
-vision/teamalpha/status
+bankai/sambonzakura/status
 ```
 
 Status payload shape:
@@ -80,7 +82,7 @@ python addons/mqtt_servo_tracking/recognize_mqtt.py
 Optional flags:
 
 ```bash
-python addons/mqtt_servo_tracking/recognize_mqtt.py --mqtt-broker 157.173.101.159 --mqtt-port 1883 --mqtt-topic vision/teamalpha/movement --mqtt-status-topic vision/teamalpha/status --deadzone-px 80 --center-exit-hysteresis-px 30 --error-smooth-alpha 0.35 --search-delay-sec 0.8 --command-confirm-frames 2 --mqtt-min-interval 0.15 --mqtt-status-min-interval 0.25
+python addons/mqtt_servo_tracking/recognize_mqtt.py --mqtt-broker 10.12.75.124 --mqtt-port 1883 --mqtt-topic bankai/sambonzakura/movement --mqtt-status-topic bankai/sambonzakura/status --camera-index 1 --deadzone-px 80 --center-exit-hysteresis-px 30 --error-smooth-alpha 0.35 --search-delay-sec 0.8 --command-confirm-frames 2 --mqtt-min-interval 0.15 --mqtt-status-min-interval 0.25
 ```
 
 Use `--disable-mqtt` to run the recognizer without publishing MQTT messages.
@@ -96,7 +98,7 @@ dashboard/index.html
 The dashboard connects directly to MQTT over WebSockets:
 
 ```text
-ws://157.173.101.159:9001
+ws://127.0.0.1:9001
 ```
 
 It subscribes to both the movement topic and the dashboard status topic. If your broker uses a different WebSocket port or path, change it in the dashboard input field and reconnect.
@@ -116,9 +118,9 @@ Plain MQTT port `1883` cannot be used directly by a browser.
 3. Confirm the MQTT settings:
 
    ```cpp
-   const char* MQTT_SERVER = "157.173.101.159";
+   const char* MQTT_SERVER = "10.12.75.124";
    const uint16_t MQTT_PORT = 1883;
-   const char* MQTT_TOPIC = "vision/teamalpha/movement";
+   const char* MQTT_TOPIC = "bankai/sambonzakura/movement";
    ```
 
 4. Tune the servo constants:
@@ -159,6 +161,6 @@ powershell -ExecutionPolicy Bypass -File addons/mqtt_servo_tracking/esp8266/uplo
 ## Troubleshooting
 
 - Python publishes but ESP8266 does not move: check ESP Serial Monitor, Wi-Fi credentials, broker, topic, and servo wiring.
-- Dashboard stays offline: confirm MQTT over WebSockets is enabled at `ws://157.173.101.159:9001`.
+- Dashboard stays offline: confirm MQTT over WebSockets is enabled at `ws://127.0.0.1:9001`.
 - Recognizer is slow on CPU: lower camera resolution in `recognize_mqtt.py`.
 - Known faces show as unknown: enroll more samples or increase the recognition threshold with `+`.
