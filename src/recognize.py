@@ -39,22 +39,27 @@ except Exception as e:
     _MP_IMPORT_ERROR = e
 
 # Reuse your known-good alignment method
-from .config import camera_open_error_message, get_camera_index, open_camera
+from .config import camera_open_error_message, get_camera_index, get_ui_config, open_camera
+from .face_track import (
+    FaceDet,
+    FaceTrackStabilizer,
+    StableFaceTrack,
+    locked_roi_bounds,
+)
+from .recognize_ui import TEXT, draw_face_annotation, draw_recognize_hud, draw_text_with_shadow
 from .haar_5pt import align_face_5pt
 from .onnx_providers import select_provider_interactive, get_provider_display_name
+
+
+def _track_display_index(tracks: List[StableFaceTrack], track_id: int) -> Optional[int]:
+    for i, track in enumerate(tracks):
+        if track.track_id == track_id:
+            return i + 1
+    return None
 
 # -------------------------
 # Data
 # -------------------------
-@dataclass
-class FaceDet:
-    x1: int
-    y1: int
-    x2: int
-    y2: int
-    score: float
-    kps: np.ndarray # (5,2) float32 in FULL-frame coords
-
 @dataclass
 class ActionType(Enum):
     FACE_LOCKED = auto()
@@ -387,6 +392,32 @@ class HaarFaceMesh5pt:
             )
         return out
 
+    def detect_locked_roi(
+        self,
+        frame_bgr: np.ndarray,
+        anchor_kps: np.ndarray,
+        pad_x: float = 0.90,
+        pad_y: float = 0.55,
+        shift_x: float = 0.0,
+    ) -> Optional[FaceDet]:
+        H, W = frame_bgr.shape[:2]
+        rx1, ry1, rx2, ry2 = locked_roi_bounds(
+            anchor_kps, W, H, pad_x=pad_x, pad_y=pad_y, shift_x=shift_x
+        )
+        roi = frame_bgr[ry1:ry2, rx1:rx2]
+        kps_roi = self._roi_facemesh_5pt(roi)
+        if kps_roi is None:
+            return None
+        kps = kps_roi.copy()
+        kps[:, 0] += float(rx1)
+        kps[:, 1] += float(ry1)
+        eye_span = float(max(np.linalg.norm(kps[1] - kps[0]), 12.0))
+        if not _kps_span_ok(kps, min_eye_dist=max(8.0, 0.12 * eye_span)):
+            return None
+        bb = _bbox_from_5pt(kps, pad_x=0.55, pad_y_top=0.85, pad_y_bot=1.15)
+        x1, y1, x2, y2 = _clip_xyxy(bb[0], bb[1], bb[2], bb[3], W, H)
+        return FaceDet(x1=x1, y1=y1, x2=x2, y2=y2, score=1.0, kps=kps.astype(np.float32))
+
     def close(self):
         if hasattr(self, 'detector'):
             self.detector.close()
@@ -439,74 +470,6 @@ class FaceDBMatcher:
             similarity=float(best_sim),
             accepted=bool(ok),
         )
-
-# -------------------------
-# UI Helpers
-# -------------------------
-def draw_text_with_shadow(
-    img: np.ndarray,
-    text: str,
-    pos: Tuple[int, int],
-    font_scale: float = 0.7,
-    color: Tuple[int, int, int] = (255, 255, 255),
-    thickness: int = 1,
-    shadow_offset: int = 1,
-    shadow_color: Tuple[int, int, int] = (0, 0, 0),
-    font: int = cv2.FONT_HERSHEY_DUPLEX,
-) -> None:
-    """
-    Draw text with a shadow/outline for better readability.
-    Uses FONT_HERSHEY_DUPLEX for a cleaner, more modern look.
-    """
-    x, y = pos
-    # Draw shadow (lighter shadow for less bold appearance)
-    for dx, dy in [(shadow_offset, shadow_offset), (-shadow_offset, shadow_offset), 
-                   (shadow_offset, -shadow_offset), (-shadow_offset, -shadow_offset)]:
-        cv2.putText(img, text, (x + dx, y + dy), font, font_scale, shadow_color, thickness, cv2.LINE_AA)
-    # Draw main text
-    cv2.putText(img, text, (x, y), font, font_scale, color, thickness, cv2.LINE_AA)
-
-
-def draw_text_box(
-    img: np.ndarray,
-    text: str,
-    pos: Tuple[int, int],
-    font_scale: float = 0.7,
-    text_color: Tuple[int, int, int] = (255, 255, 255),
-    bg_color: Tuple[int, int, int] = (0, 0, 0),
-    alpha: float = 0.7,
-    padding: int = 8,
-    font: int = cv2.FONT_HERSHEY_DUPLEX,
-) -> Tuple[int, int]:
-    """
-    Draw text with a semi-transparent background box for better readability.
-    Returns (width, height) of the text box.
-    """
-    x, y = pos
-    (text_width, text_height), baseline = cv2.getTextSize(text, font, font_scale, 2)
-    
-    # Create overlay for transparency
-    overlay = img.copy()
-    box_x1 = x - padding
-    box_y1 = y - text_height - padding
-    box_x2 = x + text_width + padding
-    box_y2 = y + baseline + padding
-    
-    # Ensure coordinates are within image bounds
-    h, w = img.shape[:2]
-    box_x1 = max(0, box_x1)
-    box_y1 = max(0, box_y1)
-    box_x2 = min(w, box_x2)
-    box_y2 = min(h, box_y2)
-    
-    if box_x2 > box_x1 and box_y2 > box_y1:
-        cv2.rectangle(overlay, (box_x1, box_y1), (box_x2, box_y2), bg_color, -1)
-        cv2.addWeighted(overlay, alpha, img, 1 - alpha, 0, img)
-    
-    # Draw text
-    draw_text_with_shadow(img, text, (x, y), font_scale, text_color, 1, font=font)
-    
-    return (text_width + padding * 2, text_height + padding * 2 + baseline)
 
 # -------------------------
 # Demo
@@ -595,19 +558,25 @@ def main():
     lock_threshold = 0.40  # Match recognition threshold
     max_timeout = 10.0  # seconds before unlocking if face is lost
     
-    # Face selection for locking (when multiple faces present)
-    selected_face_index: Optional[int] = None  # Index of currently selected face (None = auto-select first)
-    potential_face_to_lock: Optional[Tuple[str, np.ndarray, np.ndarray]] = None  # (name, emb, kps) of selected face
-    
-    # Temporal smoothing for better accuracy (average recent embeddings per face)
-    # Maps face_id -> list of recent embeddings (max smoothing_window)
-    face_embedding_history: Dict[int, List[np.ndarray]] = {}
-    smoothing_window = 5  # Number of frames to average
+    # Face selection for locking (stable track id, not frame index)
+    selected_track_id: Optional[int] = None
+    locked_track_id: Optional[int] = None
+    potential_face_to_lock: Optional[Tuple[str, np.ndarray, np.ndarray]] = None
 
-    # Additional label smoothing to reduce flicker in displayed names.
-    # Maps face_id -> recent predicted labels (e.g., ["Alice", "Alice", "Unknown", ...])
-    face_label_history: Dict[int, List[str]] = {}
-    label_smoothing_window = 7  # More frames here = more stable, slightly slower to react
+    ui_cfg = get_ui_config()
+    face_stabilizer = FaceTrackStabilizer(
+        bbox_alpha=float(ui_cfg["bbox_smooth_alpha"]),
+        kps_alpha=float(ui_cfg["kps_smooth_alpha"]),
+        display_alpha=float(ui_cfg.get("display_smooth_alpha", 0.14)),
+        match_max_px=float(ui_cfg["track_match_max_px"]),
+        max_missed_frames=int(ui_cfg.get("track_max_missed_frames", 12)),
+        persist_max_missed_frames=int(ui_cfg.get("track_persist_max_missed_frames", 36)),
+    )
+    locked_roi_pad_x = float(ui_cfg.get("locked_roi_pad_x", 0.90))
+    locked_roi_pad_y = float(ui_cfg.get("locked_roi_pad_y", 0.55))
+    locked_anchor_kps: Optional[np.ndarray] = None
+    smoothing_window = int(ui_cfg["embedding_smooth_window"])
+    label_smoothing_window = int(ui_cfg["label_smooth_window"])
     
     try:
         while True:
@@ -615,8 +584,31 @@ def main():
             if not ok:
                 break
             
-            faces = det.detect(frame, max_faces=5)
-            vis = frame.copy()
+            raw_faces = det.detect(frame, max_faces=5)
+            h, w = frame.shape[:2]
+            persist_ids = {locked_track_id} if locked_track_id is not None else None
+            stable_tracks = face_stabilizer.update(
+                raw_faces, w, h, persist_track_ids=persist_ids
+            )
+
+            if face_lock and locked_track_id is not None:
+                anchor_kps = locked_anchor_kps
+                locked_track = face_stabilizer.get_track(locked_track_id)
+                if locked_track is not None:
+                    anchor_kps = locked_track.det.kps
+                if anchor_kps is not None:
+                    chased = det.detect_locked_roi(
+                        frame,
+                        anchor_kps,
+                        pad_x=locked_roi_pad_x,
+                        pad_y=locked_roi_pad_y,
+                    )
+                    if chased is not None:
+                        face_stabilizer.force_update_track(locked_track_id, chased, w, h)
+                        locked_anchor_kps = chased.kps.astype(np.float32)
+                stable_tracks = face_stabilizer.active_tracks()
+
+            vis = frame
             
             # compute fps
             frames += 1
@@ -625,9 +617,6 @@ def main():
                 fps = frames / dt
                 frames = 0
                 t0 = time.time()
-            
-            # draw + recognize each face
-            h, w = vis.shape[:2]
             thumb = 112
             pad = 8
             x0 = w - thumb - pad
@@ -640,184 +629,156 @@ def main():
                 save_action_history(face_lock.target_name, face_lock.history)
                 print(f"[FaceLock] Timeout - Unlocked {face_lock.target_name}")
                 face_lock = None
-                selected_face_index = None
+                selected_track_id = None
+                locked_track_id = None
+                locked_anchor_kps = None
                 potential_face_to_lock = None
-            
-            # Clean up embedding / label history for faces that disappeared
-            active_face_ids = set(range(len(faces)))
-            face_embedding_history = {k: v for k, v in face_embedding_history.items() if k in active_face_ids}
-            face_label_history = {k: v for k, v in face_label_history.items() if k in active_face_ids}
-            
-            # Reset selection if selected face disappeared
-            if selected_face_index is not None and selected_face_index >= len(faces):
-                selected_face_index = None
+
+            active_track_ids = {t.track_id for t in stable_tracks}
+            if selected_track_id is not None and selected_track_id not in active_track_ids:
+                selected_track_id = None
                 potential_face_to_lock = None
-            
-            for i, f in enumerate(faces):
-                cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), (0, 255, 0), 2)
-                for (x, y) in f.kps.astype(int):
-                    cv2.circle(vis, (int(x), int(y)), 2, (0, 255, 0), -1)
-                
-                # align -> embed -> temporal smoothing -> match
-                aligned, _ = align_face_5pt(frame, f.kps, out_size=(112, 112))
-                emb_raw = embedder.embed(aligned)
-                
-                # Temporal smoothing: average recent embeddings for this face
-                if i not in face_embedding_history:
-                    face_embedding_history[i] = []
-                face_embedding_history[i].append(emb_raw)
-                if len(face_embedding_history[i]) > smoothing_window:
-                    face_embedding_history[i].pop(0)
-                
-                # Average embeddings and L2-normalize
-                if len(face_embedding_history[i]) > 0:
-                    emb_stack = np.stack(face_embedding_history[i], axis=0)
-                    emb_smooth = emb_stack.mean(axis=0)
-                    emb_smooth = emb_smooth / (np.linalg.norm(emb_smooth) + 1e-12)
-                    emb = emb_smooth.astype(np.float32)
-                else:
-                    emb = emb_raw
-                
-                mr = matcher.match(emb)
 
-                # -----------------------------
-                # Label smoothing (majority vote)
-                # -----------------------------
-                raw_label = mr.name if mr.name is not None and mr.accepted else "Unknown"
-                if i not in face_label_history:
-                    face_label_history[i] = []
-                face_label_history[i].append(raw_label)
-                if len(face_label_history[i]) > label_smoothing_window:
-                    face_label_history[i].pop(0)
-
-                hist = face_label_history[i]
-                if hist:
-                    # Majority label in recent history
-                    uniq = set(hist)
-                    majority_label = max(uniq, key=hist.count)
-                    unknown_count = hist.count("Unknown")
-                    unknown_ratio = unknown_count / len(hist)
-
-                    # Only show a name if it dominates recent history and
-                    # there aren't too many 'Unknown' frames.
-                    if majority_label != "Unknown" and unknown_ratio < 0.5:
-                        stable_label = majority_label
-                    else:
-                        stable_label = "Unknown"
-                else:
-                    stable_label = raw_label
-                
-                # Check if this is our locked face
+            for display_idx, track in enumerate(stable_tracks, start=1):
+                f_draw = track.draw_det()
+                f = track.det
+                tid = track.track_id
+                aligned: Optional[np.ndarray] = None
+                emb: Optional[np.ndarray] = None
+                mr_accepted = False
                 is_locked_face = False
-                if face_lock and mr.name == face_lock.target_name and mr.accepted:
-                    # Update face lock with new position and detect actions
+
+                if face_lock and locked_track_id is not None and tid == locked_track_id:
+                    if track.missed_frames > 0:
+                        continue
+                    is_locked_face = True
+                    label = face_lock.target_name
+                    line1 = f"{label} (LOCKED)"
                     actions = face_lock.update_position(f.kps)
                     face_lock.history.extend(actions)
                     for action in actions:
                         print(f"[Action] {action.type.name}: {action.details}")
-                    is_locked_face = True
-                
-                # label (use smoothed/stable label for display to reduce flicker)
-                label = stable_label
-                status = " (LOCKED)" if is_locked_face else ""
-                line1 = f"{label}{status}"
-                line2 = f"dist={mr.distance:.3f} sim={mr.similarity:.3f}"
-                
-                # Determine if this face is selected for locking
-                is_selected = (selected_face_index == i) if selected_face_index is not None else False
-                
-                # Auto-select first recognized face if no manual selection
-                if selected_face_index is None and not face_lock and mr.name and mr.accepted:
-                    selected_face_index = i
+                    locked_anchor_kps = f.kps.astype(np.float32)
+                    line2 = "tracking"
+                    mr_accepted = True
+                elif face_lock and locked_track_id is not None:
+                    continue
+                else:
+                    aligned, _ = align_face_5pt(frame, f.kps, out_size=(112, 112))
+                    emb_raw = embedder.embed(aligned)
+                    track.embedding_history.append(emb_raw)
+                    if len(track.embedding_history) > smoothing_window:
+                        track.embedding_history.pop(0)
+                    if track.embedding_history:
+                        emb_stack = np.stack(track.embedding_history, axis=0)
+                        emb_smooth = emb_stack.mean(axis=0)
+                        emb_smooth = emb_smooth / (np.linalg.norm(emb_smooth) + 1e-12)
+                        emb = emb_smooth.astype(np.float32)
+                    else:
+                        emb = emb_raw
+
+                    mr = matcher.match(emb)
+                    raw_label = mr.name if mr.name is not None and mr.accepted else "Unknown"
+                    track.label_history.append(raw_label)
+                    if len(track.label_history) > label_smoothing_window:
+                        track.label_history.pop(0)
+                    hist = track.label_history
+                    if hist:
+                        uniq = set(hist)
+                        majority_label = max(uniq, key=hist.count)
+                        unknown_count = hist.count("Unknown")
+                        unknown_ratio = unknown_count / len(hist)
+                        if majority_label != "Unknown" and unknown_ratio < 0.5:
+                            stable_label = majority_label
+                        else:
+                            stable_label = "Unknown"
+                    else:
+                        stable_label = raw_label
+
+                    label = stable_label
+                    line1 = label
+                    line2 = f"dist={mr.distance:.3f} sim={mr.similarity:.3f}"
+                    mr_accepted = mr.accepted
+
+                is_selected = (selected_track_id == tid) if selected_track_id is not None else False
+                if (
+                    selected_track_id is None
+                    and not face_lock
+                    and emb is not None
+                    and mr_accepted
+                    and label != "Unknown"
+                ):
+                    selected_track_id = tid
                     is_selected = True
-                    potential_face_to_lock = (mr.name, emb, f.kps)
-                
-                # Update potential lock target if this is the selected face
-                if is_selected and not face_lock:
-                    if mr.name and mr.accepted:
-                        potential_face_to_lock = (mr.name, emb, f.kps)
+                    potential_face_to_lock = (label, emb, f.kps)
+
+                if is_selected and not face_lock and emb is not None:
+                    if mr_accepted and label != "Unknown":
+                        potential_face_to_lock = (label, emb, f.kps)
                     else:
                         potential_face_to_lock = None
-                
-                # color and border: locked > selected > known > unknown
+
                 if is_locked_face:
-                    color = (255, 165, 0)  # Orange for locked face
-                    border_thickness = 4
-                    cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), color, border_thickness)
+                    kind = "locked"
                 elif is_selected:
-                    color = (255, 255, 0)  # Cyan/Yellow for selected face
-                    border_thickness = 4
-                    cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), color, border_thickness)
-                    # Draw selection indicator
-                    cv2.circle(vis, (f.x1 + 15, f.y1 + 15), 8, color, -1)
-                    draw_text_with_shadow(vis, "SELECTED", (f.x1, f.y2 + 25), 0.65, color, 1, font=cv2.FONT_HERSHEY_DUPLEX)
+                    kind = "selected"
+                elif mr_accepted:
+                    kind = "known"
                 else:
-                    color = (0, 255, 0) if mr.accepted else (0, 0, 255)
-                    border_thickness = 2
-                    cv2.rectangle(vis, (f.x1, f.y1), (f.x2, f.y2), color, border_thickness)
-                
-                # Draw name label with better font and shadow
-                draw_text_with_shadow(vis, line1, (f.x1, max(0, f.y1 - 28)), 0.85, color, 1, font=cv2.FONT_HERSHEY_DUPLEX)
-                draw_text_with_shadow(vis, line2, (f.x1, max(0, f.y1 - 6)), 0.65, color, 1, font=cv2.FONT_HERSHEY_DUPLEX)
-                
-                # Show lock hint for selected face
+                    kind = "unknown"
+                hint = ""
                 if is_selected and not face_lock and potential_face_to_lock:
-                    hint_text = f"Press 'l' to lock {potential_face_to_lock[0]}"
-                    draw_text_with_shadow(vis, hint_text, (f.x1, f.y2 + 45), 0.65, (255, 255, 0), 1, font=cv2.FONT_HERSHEY_DUPLEX)
-                
-                # aligned preview thumbnails (stack)
-                if y0 + thumb <= h and shown < 4:
+                    hint = f"L to lock {potential_face_to_lock[0]}"
+                draw_face_annotation(
+                    vis,
+                    f_draw.x1,
+                    f_draw.y1,
+                    f_draw.x2,
+                    f_draw.y2,
+                    title=line1,
+                    subtitle=line2,
+                    kind=kind,
+                    hint=hint,
+                )
+
+                if aligned is not None and y0 + thumb <= h and shown < 4:
                     vis[y0:y0 + thumb, x0:x0 + thumb] = aligned
                     draw_text_with_shadow(
                         vis,
-                        f"{i+1}:{label}",
+                        f"{display_idx}:{label}",
                         (x0, y0 - 6),
                         0.6,
-                        color,
+                        TEXT,
                         1,
-                        font=cv2.FONT_HERSHEY_DUPLEX,
                     )
                     y0 += thumb + pad
                     shown += 1
-                
+
                 if show_debug:
                     dbg = f"kpsLeye=({f.kps[0,0]:.0f},{f.kps[0,1]:.0f})"
-                    draw_text_with_shadow(vis, dbg, (10, h - 20), 0.65, (255, 255, 255), 1, font=cv2.FONT_HERSHEY_DUPLEX)
-            
-            # Draw UI elements with proper spacing and modern styling
-            y_offset = 35
-            
-            # Main header with background box
-            header = f"IDs: {len(matcher._names)} | Threshold: {matcher.dist_thresh:.2f}"
-            if fps is not None:
-                header += f" | FPS: {fps:.1f}"
-            draw_text_box(vis, header, (12, y_offset), 0.75, (200, 255, 200), (20, 20, 20), 0.75, 6, cv2.FONT_HERSHEY_DUPLEX)
-            y_offset += 40
-            
-            # Lock status with enhanced styling
-            if face_lock:
-                status_text = f"🔒 LOCKED ON: {face_lock.target_name} (Frames: {face_lock.consecutive_frames})"
-                draw_text_box(vis, status_text, (12, y_offset), 0.85, (255, 200, 100), (40, 20, 0), 0.8, 8, cv2.FONT_HERSHEY_DUPLEX)
-                y_offset += 40
-                
-                # Last action
-                if face_lock.history and len(face_lock.history) > 0:
-                    last_action = face_lock.history[-1]
-                    action_text = f"Last Action: {last_action.type.name} - {last_action.details}"
-                    draw_text_with_shadow(vis, action_text, (12, h - 25), 0.65, (200, 255, 255), 1, font=cv2.FONT_HERSHEY_DUPLEX)
-            else:
-                if len(faces) > 1:
-                    if selected_face_index is not None and selected_face_index < len(faces):
-                        status_text = f"👤 Selected face {selected_face_index + 1}/{len(faces)} | ← → to change | 'l' to lock"
-                    else:
-                        status_text = f"👥 {len(faces)} faces detected | ← → to select | 'l' to lock"
-                elif len(faces) == 1:
-                    status_text = f"👤 Press 'l' to lock the recognized face"
-                else:
-                    status_text = f"🔍 No faces detected"
-                draw_text_box(vis, status_text, (12, y_offset), 0.75, (200, 255, 200), (0, 40, 0), 0.7, 6, cv2.FONT_HERSHEY_DUPLEX)
-                y_offset += 40
-            
+                    draw_text_with_shadow(vis, dbg, (w - 210, 92 + display_idx * 18), 0.5, TEXT, 1)
+
+            last_action_text = None
+            if face_lock and face_lock.history:
+                act = face_lock.history[-1]
+                last_action_text = f"{act.type.name}: {act.details}"
+            sel_num = (
+                _track_display_index(stable_tracks, selected_track_id)
+                if selected_track_id is not None
+                else None
+            )
+            draw_recognize_hud(
+                vis,
+                num_ids=len(matcher._names),
+                threshold=matcher.dist_thresh,
+                fps=fps,
+                face_lock_name=face_lock.target_name if face_lock else None,
+                lock_frames=face_lock.consecutive_frames if face_lock else 0,
+                n_faces=len(stable_tracks),
+                selected_num=sel_num,
+                last_action=last_action_text,
+            )
+
             # Handle key presses
             key_raw = cv2.waitKey(1)
             key = key_raw & 0xFF
@@ -832,21 +793,31 @@ def main():
                 arrow_key = (key_raw >> 8) & 0xFF
             
             if arrow_key == 75 or key == ord('a'):  # Left arrow or 'a' - previous face
-                if not face_lock and len(faces) > 0:
-                    if selected_face_index is None:
-                        selected_face_index = len(faces) - 1
+                if not face_lock and stable_tracks:
+                    if selected_track_id is None:
+                        selected_track_id = stable_tracks[-1].track_id
                     else:
-                        selected_face_index = (selected_face_index - 1) % len(faces)
-                    potential_face_to_lock = None  # Will be updated in next frame
-                    print(f"[FaceSelect] Selected face {selected_face_index + 1}/{len(faces)}")
+                        idx = next(
+                            (i for i, t in enumerate(stable_tracks) if t.track_id == selected_track_id),
+                            0,
+                        )
+                        selected_track_id = stable_tracks[(idx - 1) % len(stable_tracks)].track_id
+                    potential_face_to_lock = None
+                    sel_num = _track_display_index(stable_tracks, selected_track_id)
+                    print(f"[FaceSelect] Selected face {sel_num}/{len(stable_tracks)}")
             elif arrow_key == 77 or key == ord('f'):  # Right arrow or 'f' - next face
-                if not face_lock and len(faces) > 0:
-                    if selected_face_index is None:
-                        selected_face_index = 0
+                if not face_lock and stable_tracks:
+                    if selected_track_id is None:
+                        selected_track_id = stable_tracks[0].track_id
                     else:
-                        selected_face_index = (selected_face_index + 1) % len(faces)
-                    potential_face_to_lock = None  # Will be updated in next frame
-                    print(f"[FaceSelect] Selected face {selected_face_index + 1}/{len(faces)}")
+                        idx = next(
+                            (i for i, t in enumerate(stable_tracks) if t.track_id == selected_track_id),
+                            0,
+                        )
+                        selected_track_id = stable_tracks[(idx + 1) % len(stable_tracks)].track_id
+                    potential_face_to_lock = None
+                    sel_num = _track_display_index(stable_tracks, selected_track_id)
+                    print(f"[FaceSelect] Selected face {sel_num}/{len(stable_tracks)}")
             
             if key == ord("q"):  # Quit
                 break
@@ -867,7 +838,9 @@ def main():
                     save_action_history(face_lock.target_name, face_lock.history)
                     print(f"[FaceLock] Unlocked {face_lock.target_name}")
                     face_lock = None
-                    selected_face_index = None
+                    selected_track_id = None
+                    locked_track_id = None
+                    locked_anchor_kps = None
                     potential_face_to_lock = None
                 # Only allow locking if we have a selected recognized face
                 elif potential_face_to_lock and potential_face_to_lock[0] is not None:
@@ -883,10 +856,16 @@ def main():
                         current_time,
                         f"Face locked: {name}"
                     ))
-                    print(f"[FaceLock] Locked onto {name} (face {selected_face_index + 1 if selected_face_index is not None else '?'})")
+                    locked_track_id = selected_track_id
+                    for track in stable_tracks:
+                        if track.track_id == locked_track_id:
+                            locked_anchor_kps = track.det.kps.astype(np.float32)
+                            break
+                    sel_num = _track_display_index(stable_tracks, selected_track_id) if selected_track_id is not None else None
+                    print(f"[FaceLock] Locked onto {name} (face {sel_num if sel_num is not None else '?'})")
                     # Keep selection for visual feedback, but locking is done
             
-            cv2.imshow("Face Recognition - Press 'q' to quit", vis)
+            cv2.imshow("Face Recognition", vis)
     finally:
         det.close()
         cap.release()

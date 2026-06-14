@@ -85,12 +85,19 @@ def get_mqtt_broker_lan_ip() -> str:
 
 def get_ui_config() -> Dict[str, Any]:
     defaults = {
-        "bbox_smooth_alpha": 0.22,
-        "kps_smooth_alpha": 0.30,
+        "bbox_smooth_alpha": 0.18,
+        "kps_smooth_alpha": 0.22,
+        "display_smooth_alpha": 0.14,
         "embedding_smooth_window": 8,
         "label_smooth_window": 12,
         "track_match_max_px": 140,
-        "track_max_missed_frames": 8,
+        "track_max_missed_frames": 12,
+        "track_persist_max_missed_frames": 36,
+        "locked_reacquire_delay_frames": 4,
+        "locked_roi_pad_x": 0.90,
+        "locked_roi_pad_y": 0.55,
+        "locked_roi_shift_factor": 0.35,
+        "evidence_snapshot_frames": 10,
     }
     cfg = load_config()
     ui = cfg.get("ui", {})
